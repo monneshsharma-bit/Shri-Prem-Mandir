@@ -1,0 +1,1173 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Film,
+  FolderOpen,
+  Image as ImageIcon,
+  Layers,
+  Maximize2,
+  Minimize2,
+  Pause,
+  Play,
+  Repeat,
+  Settings,
+  Shuffle,
+  Upload,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+} from '../firebase';
+import { useTemple } from '../context/TempleContext';
+import { AdminAccessRequestBox } from '../components/AdminAccessRequestBox';
+import { AdminImageControl } from '../components/AdminImageControl';
+import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
+import { GalleryPhoto, GalleryVideo, SlideDurationSeconds } from '../types';
+import {
+  clampString,
+  detectDeviceSource,
+  generateRecordId,
+  isValidSafeUrl,
+  toYoutubeEmbedUrl,
+} from '../utils/templeUtils';
+import {
+  generateImageThumbnail,
+  generateVideoThumbnail,
+  uploadMediaWithProgress,
+  validateMediaFile,
+} from '../utils/mediaUpload';
+import { t } from '../data/translations';
+
+type MediaFilterTab = 'all' | 'photos' | 'videos';
+
+type PlaylistItem =
+  | {
+      kind: 'photo';
+      id: string;
+      title: string;
+      album: string;
+      caption: string;
+      imageUrl: string;
+      thumbnailUrl: string;
+      sortOrder: number;
+    }
+  | {
+      kind: 'video';
+      id: string;
+      title: string;
+      album: string;
+      caption: string;
+      videoUrl: string;
+      youtubeUrl: string;
+      thumbnailUrl: string;
+      sortOrder: number;
+    };
+
+const SLIDE_DURATIONS: SlideDurationSeconds[] = [3, 5, 6, 10, 15];
+const GRID_PAGE_SIZE = 24;
+
+export function PhotoGalleryPage() {
+  const {
+    language,
+    galleryPhotos,
+    galleryVideos,
+    websiteSettings,
+    isAdmin,
+    refreshPublicData,
+  } = useTemple();
+
+  const slideDurationSec: SlideDurationSeconds = websiteSettings.gallerySlideDuration || 6;
+
+  const approvedPhotos = useMemo(
+    () => galleryPhotos.filter((p) => p.status === 'approved'),
+    [galleryPhotos]
+  );
+  const approvedVideos = useMemo(
+    () => galleryVideos.filter((v) => v.status === 'approved'),
+    [galleryVideos]
+  );
+
+  // Unified ordered playlist of Photos + Playable Videos
+  const masterPlaylist = useMemo<PlaylistItem[]>(() => {
+    const items: PlaylistItem[] = [];
+
+    approvedPhotos.forEach((p, idx) => {
+      items.push({
+        kind: 'photo',
+        id: p.id,
+        title: p.title,
+        album: p.album,
+        caption: p.caption || '',
+        imageUrl: p.imageUrl,
+        thumbnailUrl: p.thumbnailUrl || p.imageUrl,
+        sortOrder: typeof p.sortOrder === 'number' ? p.sortOrder : (idx + 1) * 10,
+      });
+    });
+
+    approvedVideos.forEach((v, idx) => {
+      const hasUploaded = Boolean(v.videoUrl && isValidSafeUrl(v.videoUrl));
+      const hasYoutube = Boolean(toYoutubeEmbedUrl(v.youtubeUrl));
+      if (!hasUploaded && !hasYoutube) return;
+      items.push({
+        kind: 'video',
+        id: v.id,
+        title: v.title,
+        album: v.album,
+        caption: v.description || '',
+        videoUrl: v.videoUrl || '',
+        youtubeUrl: v.youtubeUrl || '',
+        thumbnailUrl: v.thumbnailUrl || EVENING_AARTI_IMAGE,
+        sortOrder:
+          typeof v.sortOrder === 'number'
+            ? v.sortOrder
+            : (approvedPhotos.length + idx + 1) * 10,
+      });
+    });
+
+    return items.sort((a, b) => a.sortOrder - b.sortOrder);
+  }, [approvedPhotos, approvedVideos]);
+
+  const albums = useMemo(() => {
+    const set = new Set<string>();
+    approvedPhotos.forEach((p) => set.add(p.album));
+    approvedVideos.forEach((v) => set.add(v.album));
+    return ['All Albums', ...Array.from(set)];
+  }, [approvedPhotos, approvedVideos]);
+
+  const [mediaTab, setMediaTab] = useState<MediaFilterTab>('all');
+  const [selectedAlbum, setSelectedAlbum] = useState('All Albums');
+  const [visibleLimit, setVisibleLimit] = useState(GRID_PAGE_SIZE);
+
+  // Slideshow & Video Playback State
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [isMuted, setIsMuted] = useState(true);
+  const [isRepeat, setIsRepeat] = useState(true);
+  const [isShuffle, setIsShuffle] = useState(false);
+  const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
+
+  // Fullscreen State (Native Fullscreen API + CSS viewport fallback for iOS Safari)
+  const stageRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement>(null);
+  const [isNativeFullscreen, setIsNativeFullscreen] = useState(false);
+  const [isCssFullscreen, setIsCssFullscreen] = useState(false);
+  const [savingDuration, setSavingDuration] = useState(false);
+
+  // Direct Gallery Uploader (Always Visible Block, Admin Sign-In Enforced)
+  const galleryUploadRef = useRef<HTMLInputElement>(null);
+  const photoOnlyInputRef = useRef<HTMLInputElement>(null);
+  const videoOnlyInputRef = useRef<HTMLInputElement>(null);
+  const [uploadPanelOpen, setUploadPanelOpen] = useState(true);
+  const [uploadAlbum, setUploadAlbum] = useState('Temple Chronicles');
+  const [uploadDragActive, setUploadDragActive] = useState(false);
+  const [galleryUploading, setGalleryUploading] = useState(false);
+  const [galleryUploadPct, setGalleryUploadPct] = useState(0);
+  const [galleryUploadMsg, setGalleryUploadMsg] = useState('');
+  const [galleryUploadErr, setGalleryUploadErr] = useState('');
+
+  const handleGalleryDirectUpload = async (filesList: FileList | null) => {
+    if (!filesList || filesList.length === 0) return;
+    if (!isAdmin || !auth.currentUser) {
+      setGalleryUploadErr(
+        t(
+          language,
+          'Please sign in with an authorized Admin or approved Gmail account first to upload photos or videos.',
+          'फ़ोटो व वीडियो अपलोड करने के लिए पहले अधिकृत एडमिन या अनुमोदित जीमेल खाते से साइन इन करें।'
+        )
+      );
+      return;
+    }
+    setGalleryUploadErr('');
+    setGalleryUploadMsg('');
+    setGalleryUploading(true);
+    setGalleryUploadPct(5);
+
+    const uid = auth.currentUser.uid;
+    const device = detectDeviceSource();
+    const files = Array.from(filesList).slice(0, 50);
+    let maxOrder = masterPlaylist.reduce((m, item) => Math.max(m, item.sortOrder), 0);
+    let success = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const check = validateMediaFile(file);
+        if (!check.valid || !check.kind) continue;
+
+        const thumbFile =
+          check.kind === 'image'
+            ? await generateImageThumbnail(file, 480)
+            : await generateVideoThumbnail(file, 480);
+
+        const uploaded = await uploadMediaWithProgress(file, thumbFile, (pct) =>
+          setGalleryUploadPct(Math.round(((i + pct / 100) / files.length) * 100))
+        );
+
+        maxOrder += 10;
+        const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
+        const id = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
+
+        if (uploaded.kind === 'image') {
+          const docData: GalleryPhoto = {
+            id,
+            title: clampString(baseTitle || 'Temple Photograph', 120),
+            album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+            caption: '',
+            imageUrl: uploaded.url,
+            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+            sortOrder: maxOrder,
+            fileSize: uploaded.size,
+            mimeType: uploaded.mimeType,
+            sourceDevice: device,
+            status: 'approved',
+            isSliderFeatured: false,
+            uploadedBy: uid,
+          };
+          await setDoc(doc(db, 'gallery', id), {
+            ...docData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const docData: GalleryVideo = {
+            id,
+            title: clampString(baseTitle || 'Temple Video', 120),
+            album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+            description: '',
+            videoUrl: uploaded.url,
+            youtubeUrl: '',
+            thumbnailUrl: uploaded.thumbUrl || EVENING_AARTI_IMAGE,
+            sortOrder: maxOrder,
+            fileSize: uploaded.size,
+            mimeType: uploaded.mimeType,
+            loopPlayback: true,
+            status: 'approved',
+            uploadedBy: uid,
+          };
+          await setDoc(doc(db, 'videos', id), {
+            ...docData,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        success += 1;
+      }
+
+      if (success > 0) {
+        await refreshPublicData();
+        setGalleryUploadMsg(
+          t(
+            language,
+            `Uploaded ${success} file(s) directly to the Temple Gallery.`,
+            `${success} फ़ाइलें सीधे मंदिर गैलरी में अपलोड हो गईं।`
+          )
+        );
+      } else {
+        setGalleryUploadErr(
+          t(
+            language,
+            'No supported image or video files selected (JPG, PNG, WEBP, GIF, MP4, WEBM).',
+            'कोई मान्य फ़ोटो या वीडियो फ़ाइल नहीं चुनी गई।'
+          )
+        );
+      }
+    } catch (err) {
+      setGalleryUploadErr(err instanceof Error ? err.message : 'Upload failed.');
+    } finally {
+      setGalleryUploading(false);
+      setGalleryUploadPct(0);
+      if (galleryUploadRef.current) galleryUploadRef.current.value = '';
+      if (photoOnlyInputRef.current) photoOnlyInputRef.current.value = '';
+      if (videoOnlyInputRef.current) videoOnlyInputRef.current.value = '';
+    }
+  };
+
+  const isFullscreen = isNativeFullscreen || isCssFullscreen;
+
+  const filteredPlaylist = useMemo(() => {
+    if (selectedAlbum === 'All Albums') return masterPlaylist;
+    const byAlbum = masterPlaylist.filter((m) => m.album === selectedAlbum);
+    return byAlbum.length > 0 ? byAlbum : masterPlaylist;
+  }, [masterPlaylist, selectedAlbum]);
+
+  useEffect(() => {
+    if (activeIndex >= filteredPlaylist.length) {
+      setActiveIndex(0);
+    }
+  }, [filteredPlaylist.length, activeIndex]);
+
+  const currentItem = filteredPlaylist[activeIndex] || null;
+
+  const advanceNext = useCallback(() => {
+    if (filteredPlaylist.length === 0) return;
+
+    if (filteredPlaylist.length === 1) {
+      if (currentItem?.kind === 'video' && videoRef.current) {
+        if (isRepeat && isPlaying) {
+          videoRef.current.currentTime = 0;
+          videoRef.current.play().catch(() => {});
+        } else {
+          setIsPlaying(false);
+        }
+      }
+      return;
+    }
+
+    if (isShuffle) {
+      let nextIdx = activeIndex;
+      while (nextIdx === activeIndex) {
+        nextIdx = Math.floor(Math.random() * filteredPlaylist.length);
+      }
+      setActiveIndex(nextIdx);
+      return;
+    }
+
+    if (activeIndex + 1 < filteredPlaylist.length) {
+      setActiveIndex(activeIndex + 1);
+    } else if (isRepeat) {
+      setActiveIndex(0);
+    } else {
+      setIsPlaying(false);
+    }
+  }, [activeIndex, currentItem?.kind, filteredPlaylist.length, isPlaying, isRepeat, isShuffle]);
+
+  const goPrevious = useCallback(() => {
+    if (filteredPlaylist.length <= 1) return;
+    setActiveIndex(
+      (prev) => (prev - 1 + filteredPlaylist.length) % filteredPlaylist.length
+    );
+  }, [filteredPlaylist.length]);
+
+  // PHOTO-ONLY timer: NEVER fires while a video is active
+  useEffect(() => {
+    if (!isPlaying || !currentItem || currentItem.kind !== 'photo') {
+      return;
+    }
+    if (filteredPlaylist.length <= 1) return;
+
+    const timer = window.setTimeout(() => {
+      advanceNext();
+    }, slideDurationSec * 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [advanceNext, currentItem, filteredPlaylist.length, isPlaying, slideDurationSec]);
+
+  // Native <video> playback & autoplay restriction handling
+  useEffect(() => {
+    if (!currentItem || currentItem.kind !== 'video' || !currentItem.videoUrl) return;
+    const vidEl = videoRef.current;
+    if (!vidEl) return;
+
+    vidEl.muted = isMuted;
+
+    if (isPlaying) {
+      const playPromise = vidEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch((err: unknown) => {
+          // Browser blocked unmuted autoplay -> fallback cleanly to muted autoplay
+          if (err instanceof Error && err.name === 'NotAllowedError') {
+            vidEl.muted = true;
+            setIsMuted(true);
+            setAutoplayMutedNotice(true);
+            vidEl.play().catch(() => {
+              setIsPlaying(false);
+            });
+          }
+        });
+      }
+    } else {
+      vidEl.pause();
+    }
+  }, [currentItem, isMuted, isPlaying]);
+
+  // Listen for YouTube embed completion (`playerState === 0`) when a YouTube video finishes
+  useEffect(() => {
+    if (!currentItem || currentItem.kind !== 'video' || !currentItem.youtubeUrl || currentItem.videoUrl) {
+      return;
+    }
+
+    const handleYtMessage = (event: MessageEvent) => {
+      if (typeof event.data !== 'string') return;
+      try {
+        const parsed = JSON.parse(event.data) as {
+          event?: string;
+          info?: { playerState?: number };
+        };
+        if (parsed.event === 'infoDelivery' && parsed.info?.playerState === 0) {
+          advanceNext();
+        }
+      } catch {
+        // Ignore non-JSON postMessages
+      }
+    };
+
+    window.addEventListener('message', handleYtMessage);
+    return () => window.removeEventListener('message', handleYtMessage);
+  }, [advanceNext, currentItem]);
+
+  // Fullscreenchange listener & Escape handler
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsNativeFullscreen(Boolean(document.fullscreenElement));
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isCssFullscreen) {
+        setIsCssFullscreen(false);
+      } else if (e.key === 'ArrowRight') {
+        advanceNext();
+      } else if (e.key === 'ArrowLeft') {
+        goPrevious();
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [advanceNext, goPrevious, isCssFullscreen]);
+
+  const toggleFullscreen = async () => {
+    if (isFullscreen) {
+      setIsCssFullscreen(false);
+      if (document.fullscreenElement) {
+        await document.exitFullscreen().catch(() => {});
+      }
+      return;
+    }
+
+    const el = stageRef.current;
+    if (el && typeof el.requestFullscreen === 'function') {
+      try {
+        await el.requestFullscreen();
+        return;
+      } catch {
+        // Fallback to CSS fixed-viewport full-screen (e.g. mobile Safari)
+      }
+    }
+    setIsCssFullscreen(true);
+  };
+
+  const handleDurationChange = async (seconds: SlideDurationSeconds) => {
+    if (!isAdmin) return;
+    setSavingDuration(true);
+    try {
+      await setDoc(doc(db, 'website_settings', 'main'), {
+        templeName: clampString(websiteSettings.templeName, 120),
+        hindiName: clampString(websiteSettings.hindiName, 120),
+        tagline: clampString(websiteSettings.tagline, 200),
+        location: clampString(websiteSettings.location, 200),
+        welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
+        welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
+        aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
+        darshanHours: clampString(websiteSettings.darshanHours, 200),
+        contactPerson: clampString(websiteSettings.contactPerson, 100),
+        mobile: clampString(websiteSettings.mobile, 30),
+        whatsapp: clampString(websiteSettings.whatsapp, 30),
+        liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
+        liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
+        heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
+        aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
+        gallerySlideDuration: seconds,
+        updatedAt: serverTimestamp(),
+      });
+      await refreshPublicData();
+    } catch (err) {
+      handleFirestoreError(err, OperationType.WRITE, 'website_settings/main');
+    } finally {
+      setSavingDuration(false);
+    }
+  };
+
+  // Filtered Grid Items (shows all approved photos + all approved videos matching filter)
+  const gridItems = useMemo(() => {
+    const combined: Array<
+      | { kind: 'photo'; sortOrder: number; id: string; title: string; album: string; caption: string; imageUrl: string; thumbnailUrl: string }
+      | { kind: 'video'; sortOrder: number; id: string; title: string; album: string; caption: string; videoUrl: string; youtubeUrl: string; thumbnailUrl: string }
+    > = [];
+
+    if (mediaTab === 'all' || mediaTab === 'photos') {
+      approvedPhotos.forEach((p, idx) => {
+        if (selectedAlbum !== 'All Albums' && p.album !== selectedAlbum) return;
+        combined.push({
+          kind: 'photo',
+          id: p.id,
+          title: p.title,
+          album: p.album,
+          caption: p.caption || '',
+          imageUrl: p.imageUrl,
+          thumbnailUrl: p.thumbnailUrl || p.imageUrl,
+          sortOrder: typeof p.sortOrder === 'number' ? p.sortOrder : (idx + 1) * 10,
+        });
+      });
+    }
+
+    if (mediaTab === 'all' || mediaTab === 'videos') {
+      approvedVideos.forEach((v, idx) => {
+        if (selectedAlbum !== 'All Albums' && v.album !== selectedAlbum) return;
+        combined.push({
+          kind: 'video',
+          id: v.id,
+          title: v.title,
+          album: v.album,
+          caption: v.description || '',
+          videoUrl: v.videoUrl || '',
+          youtubeUrl: v.youtubeUrl || '',
+          thumbnailUrl: v.thumbnailUrl || EVENING_AARTI_IMAGE,
+          sortOrder:
+            typeof v.sortOrder === 'number'
+              ? v.sortOrder
+              : (approvedPhotos.length + idx + 1) * 10,
+        });
+      });
+    }
+
+    return combined.sort((a, b) => a.sortOrder - b.sortOrder);
+  }, [approvedPhotos, approvedVideos, mediaTab, selectedAlbum]);
+
+  const visibleGridItems = useMemo(
+    () => gridItems.slice(0, visibleLimit),
+    [gridItems, visibleLimit]
+  );
+
+  const ytEmbedUrl = useMemo(() => {
+    if (!currentItem || currentItem.kind !== 'video' || currentItem.videoUrl) return null;
+    const base = toYoutubeEmbedUrl(currentItem.youtubeUrl);
+    if (!base) return null;
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}enablejsapi=1&autoplay=${isPlaying ? 1 : 0}&mute=${isMuted ? 1 : 0}`;
+  }, [currentItem, isMuted, isPlaying]);
+
+  return (
+    <div className="max-w-[1280px] mx-auto px-4 sm:px-6 py-10 space-y-10">
+      {/* Header Section */}
+      <div className="border-b border-[#C59B38]/35 pb-7 flex flex-col md:flex-row md:items-end justify-between gap-4">
+        <div>
+          <p className="text-xs uppercase tracking-widest text-[#8C2D19] font-semibold">
+            {t(
+              language,
+              'Shri Prem Mandir · Photo & Video Archive',
+              'श्री प्रेम मंदिर · फ़ोटो एवं वीडियो संग्रह'
+            )}
+          </p>
+          <h1 className="font-display text-3xl sm:text-5xl font-bold text-[#2A0A10] mt-2">
+            {t(language, 'Temple Photo & Video Gallery', 'मंदिर फ़ोटो एवं वीडियो गैलरी')}
+          </h1>
+          <p className="mt-2 text-sm sm:text-base text-[#4B2A23] max-w-3xl">
+            {t(
+              language,
+              'Automatic mixed slideshow of temple darshan photographs and complete Aarti & festival videos. Click Full Screen for uninterrupted theater viewing.',
+              'मंदिर दर्शन के चित्रों एवं संपूर्ण आरती व उत्सव वीडियो का स्वचालित स्लाइडशो। निरंतर दर्शन के लिए फ़ुल-स्क्रीन मोड का उपयोग करें।'
+            )}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            onClick={toggleFullscreen}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold transition-colors"
+          >
+            <Maximize2 className="w-4 h-4" />
+            <span>{t(language, 'Open Full-Screen Gallery', 'फ़ुल-स्क्रीन गैलरी खोलें')}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setUploadPanelOpen((o) => !o)}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+          >
+            <Upload className="w-4 h-4" />
+            <span>{t(language, 'Photo & Video Upload Block', 'फ़ोटो व वीडियो अपलोड ब्लॉक')}</span>
+          </button>
+
+          {isAdmin && (
+            <Link
+              to="/admin?tab=media"
+              className="inline-flex items-center gap-2 px-4 py-2.5 border border-[#4A0E17] bg-[#F3EAD8] hover:bg-[#e5d8bc] text-[#4A0E17] text-xs font-semibold transition-colors"
+            >
+              <Settings className="w-4 h-4" />
+              <span>{t(language, 'Batch Upload (Up to 500) & Reorder', 'बैच अपलोड (500 तक) एवं क्रम')}</span>
+            </Link>
+          )}
+        </div>
+      </div>
+
+      {/* Dedicated Photo & Video Upload Option Block on Gallery Page */}
+      {uploadPanelOpen && (
+        <section className="bg-white border-2 border-[#C59B38] p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-[11px] uppercase tracking-widest text-[#8C2D19] font-semibold">
+                {t(language, 'Photo & Video Upload Option Block', 'फ़ोटो एवं वीडियो अपलोड विकल्प ब्लॉक')}
+              </p>
+              <h2 className="font-display text-xl font-bold text-[#2A0A10]">
+                {t(language, 'Upload Photos & Videos to Gallery', 'गैलरी में फ़ोटो एवं वीडियो अपलोड करें')}
+              </h2>
+              <p className="text-xs text-[#5C3A31] mt-0.5">
+                {t(
+                  language,
+                  'Choose Photos or Videos from PC/Mobile, or drag & drop JPG, PNG, WEBP, GIF, MP4, WEBM files below.',
+                  'कंप्यूटर/मोबाइल से फ़ोटो या वीडियो चुनें या नीचे फ़ाइलें ड्रैग व ड्रॉप करें।'
+                )}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setUploadPanelOpen(false)}
+              className="p-1.5 border border-[#C59B38]/40 text-[#4A0E17] hover:bg-[#F3EAD8]"
+              aria-label={t(language, 'Minimize uploader', 'छुपाएँ')}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {!isAdmin && <AdminAccessRequestBox compact />}
+
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              <label className="font-semibold text-[#4A0E17]">
+                {t(language, 'Album Name:', 'एल्बम नाम:')}
+              </label>
+              <input
+                type="text"
+                value={uploadAlbum}
+                onChange={(e) => setUploadAlbum(e.target.value)}
+                className="px-3 py-1.5 border border-[#C59B38]/50 bg-[#FBF7EE] sm:w-52"
+              />
+            </div>
+
+            <input
+              ref={photoOnlyInputRef}
+              type="file"
+              multiple
+              accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
+              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              className="hidden"
+            />
+            <input
+              ref={videoOnlyInputRef}
+              type="file"
+              multiple
+              accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              className="hidden"
+            />
+            <input
+              ref={galleryUploadRef}
+              type="file"
+              multiple
+              accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              className="hidden"
+            />
+
+            <button
+              type="button"
+              disabled={galleryUploading}
+              onClick={() => photoOnlyInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white font-semibold disabled:opacity-60"
+            >
+              <ImageIcon className="w-4 h-4" />
+              <span>{t(language, 'Upload Photos', 'फ़ोटो अपलोड करें')}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={galleryUploading}
+              onClick={() => videoOnlyInputRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] font-semibold disabled:opacity-60"
+            >
+              <Film className="w-4 h-4" />
+              <span>{t(language, 'Upload Videos', 'वीडियो अपलोड करें')}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={galleryUploading}
+              onClick={() => galleryUploadRef.current?.click()}
+              className="inline-flex items-center gap-2 px-4 py-2 border border-[#4A0E17]/40 bg-[#F3EAD8] hover:bg-[#e5d8bc] text-[#4A0E17] font-semibold disabled:opacity-60"
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>{t(language, 'Browse Both (PC / Mobile)', 'दोनों चुनें (PC / मोबाइल)')}</span>
+            </button>
+          </div>
+
+          {galleryUploadErr && (
+            <p className="text-xs bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-3 py-2">
+              {galleryUploadErr}
+            </p>
+          )}
+          {galleryUploadMsg && (
+            <p className="text-xs bg-[#DCFCE7] border border-[#16A34A] text-[#14532D] px-3 py-2 flex items-center gap-1.5">
+              <Check className="w-4 h-4" />
+              <span>{galleryUploadMsg}</span>
+            </p>
+          )}
+
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              setUploadDragActive(true);
+            }}
+            onDragLeave={() => setUploadDragActive(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setUploadDragActive(false);
+              handleGalleryDirectUpload(e.dataTransfer.files);
+            }}
+            onClick={() => !galleryUploading && galleryUploadRef.current?.click()}
+            className={`border-2 border-dashed p-7 text-center cursor-pointer transition-colors ${
+              uploadDragActive
+                ? 'border-[#E66C14] bg-[#FEF3C7]/60'
+                : 'border-[#C59B38]/65 bg-[#FBF7EE] hover:bg-[#F3EAD8]'
+            }`}
+          >
+            <Upload className="w-7 h-7 text-[#4A0E17] mx-auto mb-2" />
+            <p className="text-sm font-semibold text-[#2A0A10]">
+              {galleryUploading
+                ? `${t(language, 'Uploading to Temple Gallery...', 'गैलरी में अपलोड हो रहा है...')} ${galleryUploadPct}%`
+                : t(
+                    language,
+                    'Click to Browse or Drag & Drop Multiple Photos & Videos Here',
+                    'एक साथ कई फ़ोटो और वीडियो यहाँ क्लिक करके चुनें या ड्रैग करके छोड़ें'
+                  )}
+            </p>
+          </div>
+        </section>
+      )}
+
+      {/* Unified Full-Screen Theater Slideshow Stage */}
+      {currentItem && (
+        <section
+          ref={stageRef}
+          className={
+            isCssFullscreen
+              ? 'fixed inset-0 z-50 bg-[#120306] text-[#FBF7EE] flex flex-col justify-between'
+              : `bg-[#1B0509] text-[#FBF7EE] border-2 border-[#C59B38]/60 shadow-2xl flex flex-col ${
+                  isNativeFullscreen ? 'h-screen w-screen justify-between' : ''
+                }`
+          }
+          aria-label={t(language, 'Temple Gallery Slideshow Player', 'मंदिर गैलरी स्लाइडशो')}
+        >
+          {/* Top Stage Info Bar */}
+          <div className="px-4 sm:px-6 py-3 bg-[#2B070D]/95 border-b border-[#C59B38]/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-[11px] uppercase tracking-wider text-[#F6DF9B]">
+                <span className="px-2 py-0.5 bg-[#4A0E17] border border-[#C59B38]/40 font-semibold">
+                  {currentItem.kind === 'photo'
+                    ? t(language, `Photo · ${slideDurationSec}s`, `फ़ोटो · ${slideDurationSec} सेकंड`)
+                    : t(language, 'Video · Full Playback', 'वीडियो · पूर्ण प्लेबैक')}
+                </span>
+                <span className="text-[#E8D5A7]/80 truncate">{currentItem.album}</span>
+                <span className="font-mono-nums text-[#E8D5A7]/70">
+                  {activeIndex + 1} / {filteredPlaylist.length}
+                </span>
+              </div>
+              <h2 className="font-display text-base sm:text-xl font-bold text-[#FBF7EE] truncate mt-0.5">
+                {currentItem.title}
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {isAdmin && (
+                <div className="hidden sm:flex items-center gap-1.5 bg-[#1B0509] border border-[#C59B38]/35 px-2.5 py-1 text-[11px]">
+                  <span className="text-[#E8D5A7]">
+                    {t(language, 'Photo Delay:', 'फ़ोटो समय:')}
+                  </span>
+                  {SLIDE_DURATIONS.map((sec) => (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={savingDuration}
+                      onClick={() => handleDurationChange(sec)}
+                      className={`px-1.5 py-0.5 font-mono-nums transition-colors ${
+                        slideDurationSec === sec
+                          ? 'bg-[#E66C14] text-white font-bold'
+                          : 'text-[#F6DF9B]/80 hover:bg-[#4A0E17]'
+                      }`}
+                    >
+                      {sec}s
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-[#C59B38]/50 bg-[#3B0A12] hover:bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold"
+              >
+                {isFullscreen ? (
+                  <>
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>{t(language, 'Exit Full Screen', 'फ़ुल-स्क्रीन बंद करें')}</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3.5 h-3.5" />
+                    <span>{t(language, 'Full Screen', 'फ़ुल-स्क्रीन')}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Center Display Viewport */}
+          <div
+            className={`relative flex items-center justify-center bg-black overflow-hidden ${
+              isFullscreen ? 'flex-1 min-h-0' : 'h-[360px] sm:h-[480px] lg:h-[560px]'
+            }`}
+          >
+            {currentItem.kind === 'photo' ? (
+              <img
+                key={currentItem.id}
+                src={currentItem.imageUrl}
+                alt={currentItem.title}
+                referrerPolicy="no-referrer"
+                className="max-h-full max-w-full w-auto h-auto object-contain transition-opacity duration-700"
+              />
+            ) : currentItem.videoUrl ? (
+              <div className="relative w-full h-full flex items-center justify-center">
+                <video
+                  ref={videoRef}
+                  key={currentItem.id}
+                  src={currentItem.videoUrl}
+                  poster={currentItem.thumbnailUrl || undefined}
+                  controls
+                  playsInline
+                  muted={isMuted}
+                  autoPlay={isPlaying}
+                  onEnded={advanceNext}
+                  className="max-h-full max-w-full w-full h-full object-contain bg-black"
+                />
+                {autoplayMutedNotice && isMuted && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMuted(false);
+                      setAutoplayMutedNotice(false);
+                      if (videoRef.current) {
+                        videoRef.current.muted = false;
+                      }
+                    }}
+                    className="absolute top-4 right-4 z-20 inline-flex items-center gap-2 px-3.5 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold shadow-lg"
+                  >
+                    <Volume2 className="w-4 h-4" />
+                    <span>{t(language, 'Tap to Unmute Audio', 'ध्वनि चालू करें')}</span>
+                  </button>
+                )}
+              </div>
+            ) : ytEmbedUrl ? (
+              <iframe
+                ref={ytIframeRef}
+                key={currentItem.id}
+                src={ytEmbedUrl}
+                title={currentItem.title}
+                onLoad={() => {
+                  ytIframeRef.current?.contentWindow?.postMessage(
+                    JSON.stringify({ event: 'listening' }),
+                    '*'
+                  );
+                }}
+                className="w-full h-full"
+                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                allowFullScreen
+              />
+            ) : null}
+
+            {/* Previous & Next Overlay Arrows */}
+            {filteredPlaylist.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={goPrevious}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 z-10 p-2.5 sm:p-3 bg-[#2B070D]/80 hover:bg-[#4A0E17] border border-[#C59B38]/50 text-[#F6DF9B]"
+                  aria-label={t(language, 'Previous item', 'पिछला')}
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={advanceNext}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 z-10 p-2.5 sm:p-3 bg-[#2B070D]/80 hover:bg-[#4A0E17] border border-[#C59B38]/50 text-[#F6DF9B]"
+                  aria-label={t(language, 'Next item', 'अगला')}
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Bottom Controls Toolbar */}
+          <div className="px-4 sm:px-6 py-3 bg-[#2B070D] border-t border-[#C59B38]/30 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setIsPlaying((p) => !p)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold"
+              >
+                {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                <span>
+                  {isPlaying ? t(language, 'Pause', 'रोकें') : t(language, 'Play', 'चलाएँ')}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={goPrevious}
+                className="inline-flex items-center gap-1 px-3 py-2 border border-[#C59B38]/40 text-[#F6DF9B] hover:bg-[#4A0E17] text-xs font-semibold"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>{t(language, 'Previous', 'पिछला')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={advanceNext}
+                className="inline-flex items-center gap-1 px-3 py-2 border border-[#C59B38]/40 text-[#F6DF9B] hover:bg-[#4A0E17] text-xs font-semibold"
+              >
+                <span>{t(language, 'Next', 'अगला')}</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const nextMute = !isMuted;
+                  setIsMuted(nextMute);
+                  setAutoplayMutedNotice(false);
+                  if (videoRef.current) videoRef.current.muted = nextMute;
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#C59B38]/40 text-[#F6DF9B] hover:bg-[#4A0E17] text-xs font-semibold"
+              >
+                {isMuted ? <VolumeX className="w-3.5 h-3.5" /> : <Volume2 className="w-3.5 h-3.5" />}
+                <span>{isMuted ? t(language, 'Unmute', 'ध्वनि चालू') : t(language, 'Mute', 'म्यूट')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsRepeat((r) => !r)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 border text-xs font-semibold transition-colors ${
+                  isRepeat
+                    ? 'bg-[#4A0E17] border-[#C59B38] text-[#F6DF9B]'
+                    : 'border-[#C59B38]/30 text-[#E8D5A7]/70 hover:bg-[#4A0E17]/50'
+                }`}
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>{t(language, 'Repeat Playlist', 'दोहराएँ')}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsShuffle((s) => !s)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 border text-xs font-semibold transition-colors ${
+                  isShuffle
+                    ? 'bg-[#4A0E17] border-[#C59B38] text-[#F6DF9B]'
+                    : 'border-[#C59B38]/30 text-[#E8D5A7]/70 hover:bg-[#4A0E17]/50'
+                }`}
+              >
+                <Shuffle className="w-3.5 h-3.5" />
+                <span>{t(language, 'Shuffle', 'शफ़ल')}</span>
+              </button>
+            </div>
+
+            {currentItem.caption && (
+              <p className="text-xs text-[#E8D5A7]/90 max-w-md truncate">{currentItem.caption}</p>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* Filter Bar: Media Type Tabs + Album Filter */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-[#C59B38]/25 pb-5">
+        <div className="flex flex-wrap gap-1.5 p-1 bg-[#F3EAD8] border border-[#C59B38]/35 w-fit">
+          <button
+            type="button"
+            onClick={() => {
+              setMediaTab('all');
+              setVisibleLimit(GRID_PAGE_SIZE);
+            }}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold transition-colors ${
+              mediaTab === 'all' ? 'bg-[#4A0E17] text-[#F6DF9B]' : 'text-[#4A0E17] hover:bg-white/60'
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>
+              {t(language, 'All Media', 'सभी मीडिया')} ({approvedPhotos.length + approvedVideos.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMediaTab('photos');
+              setVisibleLimit(GRID_PAGE_SIZE);
+            }}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold transition-colors ${
+              mediaTab === 'photos'
+                ? 'bg-[#4A0E17] text-[#F6DF9B]'
+                : 'text-[#4A0E17] hover:bg-white/60'
+            }`}
+          >
+            <ImageIcon className="w-3.5 h-3.5" />
+            <span>
+              {t(language, 'Photos', 'फ़ोटो')} ({approvedPhotos.length})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setMediaTab('videos');
+              setVisibleLimit(GRID_PAGE_SIZE);
+            }}
+            className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold transition-colors ${
+              mediaTab === 'videos'
+                ? 'bg-[#4A0E17] text-[#F6DF9B]'
+                : 'text-[#4A0E17] hover:bg-white/60'
+            }`}
+          >
+            <Film className="w-3.5 h-3.5" />
+            <span>
+              {t(language, 'Videos', 'वीडियो')} ({approvedVideos.length})
+            </span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {albums.map((album) => (
+            <button
+              key={album}
+              type="button"
+              onClick={() => {
+                setSelectedAlbum(album);
+                setVisibleLimit(GRID_PAGE_SIZE);
+                setActiveIndex(0);
+              }}
+              className={`px-3.5 py-2 text-xs font-semibold border transition-colors ${
+                selectedAlbum === album
+                  ? 'bg-[#4A0E17] text-[#F6DF9B] border-[#4A0E17]'
+                  : 'bg-white text-[#4A0E17] border-[#C59B38]/35 hover:bg-[#F3EAD8]'
+              }`}
+            >
+              {album === 'All Albums' ? t(language, 'All Albums', 'सभी एल्बम') : album}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Progressive Lazy-Loaded Gallery Grid */}
+      {visibleGridItems.length === 0 ? (
+        <div className="bg-white border border-[#C59B38]/30 p-10 text-center text-sm text-[#5C3A31]">
+          {t(language, 'No published media found in this selection.', 'इस श्रेणी में अभी कोई मीडिया उपलब्ध नहीं है।')}
+        </div>
+      ) : (
+        <div className="space-y-8">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {visibleGridItems.map((item) => {
+              const playlistIdx = filteredPlaylist.findIndex(
+                (p) => p.kind === item.kind && p.id === item.id
+              );
+
+              const handleSelectForStage = () => {
+                if (playlistIdx >= 0) {
+                  setActiveIndex(playlistIdx);
+                  setIsPlaying(true);
+                  stageRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+              };
+
+              return (
+                <article
+                  key={`${item.kind}-${item.id}`}
+                  className="bg-white border border-[#C59B38]/35 overflow-hidden flex flex-col"
+                >
+                  <button
+                    type="button"
+                    onClick={handleSelectForStage}
+                    className="group relative aspect-[4/3] w-full bg-[#2B070D] overflow-hidden text-left focus-visible:outline-2 focus-visible:outline-[#4A0E17]"
+                  >
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.title}
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                    <span className="absolute top-3 left-3 px-2 py-0.5 bg-[#2B070D]/85 border border-[#C59B38]/50 text-[#F6DF9B] text-[10px] font-semibold uppercase tracking-wider">
+                      {item.kind === 'photo'
+                        ? t(language, 'Photo', 'फ़ोटो')
+                        : t(language, 'Video', 'वीडियो')}
+                    </span>
+                    {item.kind === 'video' ? (
+                      <div className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/15 transition-colors">
+                        <div className="w-12 h-12 bg-[#E66C14] text-white flex items-center justify-center shadow-lg">
+                          <Play className="w-5 h-5 fill-current" />
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="absolute top-3 right-3 p-2 bg-[#2B070D]/80 text-[#F6DF9B] opacity-0 group-hover:opacity-100 transition-opacity">
+                        <Maximize2 className="w-4 h-4" />
+                      </div>
+                    )}
+                  </button>
+
+                  {isAdmin && (
+                    <AdminImageControl
+                      slotId={
+                        item.kind === 'photo' ? `gallery-${item.id}` : `video-thumb-${item.id}`
+                      }
+                      targetType={item.kind === 'photo' ? 'gallery' : 'video'}
+                      targetId={item.id}
+                      label={item.title}
+                      currentUrl={item.kind === 'photo' ? item.imageUrl : item.thumbnailUrl}
+                      compact
+                    />
+                  )}
+
+                  <div className="p-4 flex-1 flex flex-col justify-between">
+                    <div>
+                      <p className="text-xs text-[#8C2D19] font-medium">{item.album}</p>
+                      <h3 className="font-display text-base font-bold text-[#2A0A10] mt-0.5">
+                        {item.title}
+                      </h3>
+                      {item.caption && (
+                        <p className="mt-1 text-xs text-[#5C3A31] line-clamp-2">{item.caption}</p>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+
+          {gridItems.length > visibleLimit && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => setVisibleLimit((prev) => prev + GRID_PAGE_SIZE)}
+                className="px-6 py-3 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold tracking-wider uppercase transition-colors"
+              >
+                {t(
+                  language,
+                  `Load More (${gridItems.length - visibleLimit} remaining)`,
+                  `और देखें (${gridItems.length - visibleLimit} शेष)`
+                )}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

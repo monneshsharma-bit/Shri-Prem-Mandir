@@ -1,0 +1,6 @@
+{
+  "name": "Shri Prem Mandir",
+  "description": "Official devotional portal for Shri Prem Mandir (श्री प्रेम मंदिर), Mataji Park, Dabouli, Uttar Pradesh — Online Darshan, Pooja Booking, Aarti Live, Donations, and Sacred Gallery.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

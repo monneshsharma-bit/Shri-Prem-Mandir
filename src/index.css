@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --temple-maroon: #4A0E17;
+    --temple-maroon-deep: #2B070D;
+    --temple-cream: #FBF7EE;
+    --temple-sandstone: #F3EAD8;
+    --temple-gold: #C59B38;
+    --temple-saffron: #E66C14;
+    --temple-ink: #2A0A10;
+  }
+
+  html {
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--temple-cream);
+    color: var(--temple-ink);
+  }
+}
+
+.font-display {
+  font-family: 'Cinzel', Georgia, serif;
+}
+
+.font-hindi {
+  font-family: 'Noto Serif Devanagari', Georgia, serif;
+}
+
+.font-mono-nums {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.temple-hairline {
+  border-color: rgba(197, 155, 56, 0.28);
+}
+
+.temple-arch-frame {
+  border-top-left-radius: 9999px;
+  border-top-right-radius: 9999px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

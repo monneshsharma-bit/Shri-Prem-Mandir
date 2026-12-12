@@ -1,0 +1,849 @@
+{
+  "entities": {
+    "PoojaBooking": {
+      "title": "PoojaBooking",
+      "description": "Online Pooja booking record submitted by a devotee.",
+      "type": "object",
+      "properties": {
+        "bookingId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "devoteeName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20
+        },
+        "email": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120
+        },
+        "deityId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "deityName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "poojaType": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "poojaDate": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20
+        },
+        "gotra": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80
+        },
+        "specialPrayer": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "amount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "confirmed", "completed", "cancelled"]
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "bookingId",
+        "devoteeName",
+        "mobile",
+        "deityId",
+        "deityName",
+        "poojaType",
+        "poojaDate",
+        "amount",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Donation": {
+      "title": "Donation",
+      "description": "Online temple donation or seva pledge record.",
+      "type": "object",
+      "properties": {
+        "donationId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "donorName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "panNumber": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "purpose": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["Paytm", "UPI", "Google Pay", "PhonePe", "Card"]
+        },
+        "amount": {
+          "type": "number"
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["gateway_unconfigured", "pending_verification", "verified", "failed"]
+        },
+        "gatewayOrderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "userId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "donationId",
+        "donorName",
+        "mobile",
+        "purpose",
+        "paymentMethod",
+        "amount",
+        "paymentStatus",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Deity": {
+      "title": "Deity",
+      "description": "Sacred deity shrine profile displayed in Darshan and booking.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "hindiName": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "mantra": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "aartiTiming": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "specialDay": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "order": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "hindiName", "description", "order", "updatedAt"]
+    },
+    "GalleryPhoto": {
+      "title": "GalleryPhoto",
+      "description": "Temple photograph in the photo gallery.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "album": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "caption": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 600
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "sourceDevice": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "isSliderFeatured": {
+          "type": "boolean"
+        },
+        "uploadedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "album", "imageUrl", "status", "uploadedBy", "createdAt", "updatedAt"]
+    },
+    "GalleryVideo": {
+      "title": "GalleryVideo",
+      "description": "Temple devotional or aarti video entry.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "album": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "videoUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "youtubeUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "fileSize": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "loopPlayback": {
+          "type": "boolean"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "rejected"]
+        },
+        "uploadedBy": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "album", "status", "uploadedBy", "createdAt", "updatedAt"]
+    },
+    "Festival": {
+      "title": "Festival",
+      "description": "Upcoming temple festival or utsav event.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "hindiTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "date": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40
+        },
+        "time": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "imageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isFeatured": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "date", "description", "createdAt", "updatedAt"]
+    },
+    "AartiSchedule": {
+      "title": "AartiSchedule",
+      "description": "Daily and festival Aarti timing and stream configuration.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 120
+        },
+        "hindiName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "period": {
+          "type": "string",
+          "enum": ["morning", "evening", "special"]
+        },
+        "timing": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "streamType": {
+          "type": "string",
+          "enum": ["youtube_live", "recorded_video"]
+        },
+        "youtubeUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "recordedVideoUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isLiveNow": {
+          "type": "boolean"
+        },
+        "order": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "period", "timing", "streamType", "order", "updatedAt"]
+    },
+    "VisitorSummary": {
+      "title": "VisitorSummary",
+      "description": "Aggregate visitor statistics for the temple website.",
+      "type": "object",
+      "properties": {
+        "baseCount": {
+          "type": "number"
+        },
+        "uniqueVisitors": {
+          "type": "number"
+        },
+        "dailyDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "dailyCount": {
+          "type": "number"
+        },
+        "monthlyKey": {
+          "type": "string",
+          "maxLength": 12
+        },
+        "monthlyCount": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["baseCount", "uniqueVisitors", "dailyDate", "dailyCount", "monthlyKey", "monthlyCount", "updatedAt"]
+    },
+    "VisitorSession": {
+      "title": "VisitorSession",
+      "description": "Unique visitor session marker preventing refresh inflation.",
+      "type": "object",
+      "properties": {
+        "visitorId": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 80
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["visitorId", "dateKey", "createdAt"]
+    },
+    "WebsiteSettings": {
+      "title": "WebsiteSettings",
+      "description": "Admin-editable temple website content and streaming settings.",
+      "type": "object",
+      "properties": {
+        "templeName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "hindiName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "tagline": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "location": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "welcomeTitle": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "welcomeMessage": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "aboutHistory": {
+          "type": "string",
+          "maxLength": 4000
+        },
+        "darshanHours": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "contactPerson": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "mobile": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "whatsapp": {
+          "type": "string",
+          "maxLength": 30
+        },
+        "liveDarshanYoutubeUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "liveDarshanActive": {
+          "type": "boolean"
+        },
+        "heroImageUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "aartiBannerUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "gallerySlideDuration": {
+          "type": "number"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["templeName", "hindiName", "location", "contactPerson", "mobile", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized temple administrator registry.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "email": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "role", "createdAt"]
+    },
+    "ContactInquiry": {
+      "title": "ContactInquiry",
+      "description": "Devotee inquiry sent from the Contact Us page.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 100
+        },
+        "mobile": {
+          "type": "string",
+          "minLength": 8,
+          "maxLength": 20
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 150
+        },
+        "message": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "name", "mobile", "subject", "message", "createdAt"]
+    },
+    "TempleNotification": {
+      "title": "TempleNotification",
+      "description": "Upcoming or archived temple program notification manageable by admin.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 140
+        },
+        "hindiTitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "programDate": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 40
+        },
+        "message": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 600
+        },
+        "isArchived": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "title", "programDate", "message", "isArchived", "createdAt", "updatedAt"]
+    },
+    "ImageSlot": {
+      "title": "ImageSlot",
+      "description": "Independent image version history and override slot for website imagery.",
+      "type": "object",
+      "properties": {
+        "slotId": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 80,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["deity", "setting", "festival", "gallery", "video", "page_banner"]
+        },
+        "targetId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "currentUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 600
+        },
+        "previousUrl": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "historyUrls": {
+          "type": "array"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["slotId", "targetType", "targetId", "label", "currentUrl", "previousUrl", "historyUrls", "updatedBy", "updatedAt"]
+    },
+    "AdminEmailRecord": {
+      "title": "AdminEmailRecord",
+      "description": "Authorized secondary admin or approved media uploader registered by Gmail.",
+      "type": "object",
+      "properties": {
+        "emailKey": { "type": "string", "minLength": 5, "maxLength": 140 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 140 },
+        "role": { "type": "string", "enum": ["secondary_admin", "media_uploader"] },
+        "displayName": { "type": "string", "maxLength": 100 },
+        "grantedBy": { "type": "string", "minLength": 3, "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailKey", "email", "role", "grantedBy", "createdAt", "updatedAt"]
+    },
+    "AdminAccessRequest": {
+      "title": "AdminAccessRequest",
+      "description": "Permission request submitted by a Gmail user awaiting Admin approval.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 2, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "minLength": 2, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 5, "maxLength": 140 },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "message": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "requestedRole": { "type": "string", "enum": ["media_uploader", "admin"] },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "reviewedBy": { "type": "string", "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "uid", "email", "displayName", "message", "requestedRole", "status", "reviewedBy", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/bookings/{bookingId}": {
+      "schema": { "$ref": "#/entities/PoojaBooking" },
+      "description": "Online Pooja bookings created by devotees and managed by admins."
+    },
+    "/donations/{donationId}": {
+      "schema": { "$ref": "#/entities/Donation" },
+      "description": "Online donation records and seva pledges."
+    },
+    "/deities/{deityId}": {
+      "schema": { "$ref": "#/entities/Deity" },
+      "description": "Publicly readable temple deity profiles configurable by admins."
+    },
+    "/gallery/{photoId}": {
+      "schema": { "$ref": "#/entities/GalleryPhoto" },
+      "description": "Temple photo gallery items with approval workflow, thumbnails, and ordering."
+    },
+    "/videos/{videoId}": {
+      "schema": { "$ref": "#/entities/GalleryVideo" },
+      "description": "Temple video gallery items with approval workflow and ordering."
+    },
+    "/festivals/{festivalId}": {
+      "schema": { "$ref": "#/entities/Festival" },
+      "description": "Upcoming temple festivals and special celebrations."
+    },
+    "/aarti/{aartiId}": {
+      "schema": { "$ref": "#/entities/AartiSchedule" },
+      "description": "Morning, evening, and special festival Aarti timings and streams."
+    },
+    "/visitors/{docId}": {
+      "schema": { "$ref": "#/entities/VisitorSummary" },
+      "description": "Temple visitor counter summary document (visitors/summary)."
+    },
+    "/visitor_sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/VisitorSession" },
+      "description": "Unique visitor markers preventing duplicate counting on refresh."
+    },
+    "/website_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/WebsiteSettings" },
+      "description": "Global temple website content, slideshow duration, and live stream settings."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Authorized temple administrators."
+    },
+    "/admin_emails/{emailKey}": {
+      "schema": { "$ref": "#/entities/AdminEmailRecord" },
+      "description": "Authorized secondary admin and admin-approved Gmail uploader permissions."
+    },
+    "/admin_access_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/AdminAccessRequest" },
+      "description": "User permission requests sent from Sign-In for Admin approval."
+    },
+    "/contact_inquiries/{inquiryId}": {
+      "schema": { "$ref": "#/entities/ContactInquiry" },
+      "description": "Contact form messages submitted by devotees."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/TempleNotification" },
+      "description": "Upcoming program announcements and past temple notifications."
+    },
+    "/image_slots/{slotId}": {
+      "schema": { "$ref": "#/entities/ImageSlot" },
+      "description": "Independent website image overrides and retained previous versions for restore."
+    }
+  }
+}

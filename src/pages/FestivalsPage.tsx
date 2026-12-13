@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { Calendar, Clock } from 'lucide-react';
 import { useTemple } from '../context/TempleContext';
 import { AdminImageControl } from '../components/AdminImageControl';
+import { ResolvedImg } from '../utils/mediaAssets';
 import { HERO_BANNER_IMAGE } from '../data/templeDefaults';
 import { FESTIVAL_HI_MAP, t } from '../data/translations';
 
@@ -42,8 +43,9 @@ export function FestivalsPage() {
               className="bg-white border border-[#C59B38]/40 overflow-hidden flex flex-col"
             >
               <div className="aspect-[16/9] bg-[#2B070D] overflow-hidden">
-                <img
+                <ResolvedImg
                   src={fest.imageUrl || HERO_BANNER_IMAGE}
+                  fallbackSrc={HERO_BANNER_IMAGE}
                   alt={primaryTitle}
                   loading="lazy"
                   decoding="async"

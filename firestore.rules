@@ -370,6 +370,22 @@ service cloud.firestore {
       data.updatedAt is timestamp;
     }
 
+    function isValidMediaAsset(data) {
+      return data.keys().hasAll([
+        'id', 'dataUrl', 'mimeType', 'size', 'uploadedBy', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'dataUrl', 'mimeType', 'size', 'fileHash', 'uploadedBy', 'createdAt'
+      ]) &&
+      isValidId(data.id) && data.id.size() <= 64 &&
+      data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 850000 &&
+      (data.dataUrl[0:11] == 'data:image/' || data.dataUrl[0:11] == 'data:video/') &&
+      data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 80 &&
+      data.size is number && data.size >= 1 && data.size <= 1000000 &&
+      (!('fileHash' in data) || (data.fileHash is string && data.fileHash.size() <= 80)) &&
+      data.uploadedBy is string && data.uploadedBy.size() >= 2 && data.uploadedBy.size() <= 128 &&
+      data.createdAt is timestamp;
+    }
+
     // Collection Rules
     match /bookings/{bookingId} {
       allow get: if isSuperAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid);
@@ -638,6 +654,19 @@ service cloud.firestore {
           'historyUrls', 'updatedBy', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(slotId);
+    }
+
+    match /media_assets/{assetId} {
+      allow get: if isValidId(assetId);
+      allow list: if false;
+      allow create: if isAdmin() &&
+        isValidId(assetId) &&
+        isValidMediaAsset(incoming()) &&
+        incoming().id == assetId &&
+        incoming().uploadedBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(assetId);
     }
   }
 }

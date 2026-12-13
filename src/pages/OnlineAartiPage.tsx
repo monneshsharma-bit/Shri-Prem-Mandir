@@ -24,6 +24,7 @@ import {
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
+import { ResolvedImg, ResolvedVideo } from '../utils/mediaAssets';
 import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
 import { AARTI_HI_MAP, t } from '../data/translations';
 
@@ -38,7 +39,11 @@ export function OnlineAartiPage() {
     refreshPublicData,
   } = useTemple();
 
-  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+  const isFirebaseAdmin = Boolean(
+    auth.currentUser &&
+      isAuthorizedAdminEmail(auth.currentUser.email) &&
+      auth.currentUser.emailVerified
+  );
 
   const aartiStandbyBanner =
     imageSlots['page-aarti-banner']?.currentUrl ||
@@ -197,12 +202,27 @@ export function OnlineAartiPage() {
             : 1,
       };
 
-      await saveTempleMutation('upsertAarti', uploadTargetAarti.id, updatedFields, true);
+      const savedViaExpress = await saveTempleMutation(
+        'upsertAarti',
+        uploadTargetAarti.id,
+        updatedFields,
+        true
+      );
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
-          ...updatedFields,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        try {
+          await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+            ...updatedFields,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (fsErr) {
+          if (!savedViaExpress) {
+            throw fsErr instanceof Error
+              ? fsErr
+              : new Error('Unable to save Aarti video update.');
+          }
+        }
+      } else if (!savedViaExpress) {
+        throw new Error('Authorized Mandir Admin sign-in required.');
       }
       await refreshPublicData();
 
@@ -256,12 +276,27 @@ export function OnlineAartiPage() {
             ? Math.min(100, uploadTargetAarti.order)
             : 1,
       };
-      await saveTempleMutation('upsertAarti', uploadTargetAarti.id, clearedFields, true);
+      const savedViaExpress = await saveTempleMutation(
+        'upsertAarti',
+        uploadTargetAarti.id,
+        clearedFields,
+        true
+      );
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
-          ...clearedFields,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        try {
+          await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+            ...clearedFields,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (fsErr) {
+          if (!savedViaExpress) {
+            throw fsErr instanceof Error
+              ? fsErr
+              : new Error('Unable to remove attached Aarti video.');
+          }
+        }
+      } else if (!savedViaExpress) {
+        throw new Error('Authorized Mandir Admin sign-in required.');
       }
       await refreshPublicData();
       setYoutubeInput('');
@@ -320,7 +355,7 @@ export function OnlineAartiPage() {
           <div className="lg:col-span-8 flex flex-col bg-black">
             <div className="aspect-video flex items-center justify-center relative">
               {hasRecordedVideo && featuredAarti.streamType !== 'youtube_live' ? (
-                <video
+                <ResolvedVideo
                   key={featuredAarti.recordedVideoUrl}
                   src={featuredAarti.recordedVideoUrl}
                   controls
@@ -337,7 +372,7 @@ export function OnlineAartiPage() {
                   allowFullScreen
                 />
               ) : hasRecordedVideo ? (
-                <video
+                <ResolvedVideo
                   key={featuredAarti.recordedVideoUrl}
                   src={featuredAarti.recordedVideoUrl}
                   controls
@@ -347,8 +382,9 @@ export function OnlineAartiPage() {
                 />
               ) : (
                 <div className="relative w-full h-full">
-                  <img
+                  <ResolvedImg
                     src={aartiStandbyBanner}
+                    fallbackSrc={EVENING_AARTI_IMAGE}
                     alt={featuredAarti.name}
                     referrerPolicy="no-referrer"
                     className="w-full h-full object-cover opacity-65"

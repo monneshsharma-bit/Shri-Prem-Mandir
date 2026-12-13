@@ -54,6 +54,7 @@ import {
   sanitizeId,
 } from '../utils/templeUtils';
 import { uploadMediaWithProgress } from '../utils/mediaUpload';
+import { ResolvedImg } from '../utils/mediaAssets';
 import { DeityArtwork } from '../components/DeityArtwork';
 import { t } from '../data/translations';
 
@@ -99,7 +100,11 @@ export function AdminDashboardPage() {
     seedInitialTempleContent,
   } = useTemple();
 
-  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+  const isFirebaseAdmin = Boolean(
+    auth.currentUser &&
+      auth.currentUser.emailVerified &&
+      isAuthorizedAdminEmail(auth.currentUser.email)
+  );
 
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTabParam = searchParams.get('tab') as AdminTab | null;
@@ -271,12 +276,16 @@ export function AdminDashboardPage() {
       order: Number(editingDeity.order) || 1,
     };
     try {
-      await saveTempleMutation('upsertDeity', editingDeity.id, deityPayload, true);
+      const savedViaExpress = await saveTempleMutation('upsertDeity', editingDeity.id, deityPayload, true);
       if (isFirebaseAdmin) {
         await setDoc(doc(db, 'deities', editingDeity.id), {
           ...deityPayload,
           updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account.');
       }
       await refreshPublicData();
       setEditingDeity(null);
@@ -301,12 +310,16 @@ export function AdminDashboardPage() {
       order: Number(aartiForm.order) || 1,
     };
     try {
-      await saveTempleMutation('upsertAarti', id, aartiPayload, true);
+      const savedViaExpress = await saveTempleMutation('upsertAarti', id, aartiPayload, true);
       if (isFirebaseAdmin) {
         await setDoc(doc(db, 'aarti', id), {
           ...aartiPayload,
           updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account.');
       }
       await refreshPublicData();
       setAartiForm({
@@ -349,21 +362,43 @@ export function AdminDashboardPage() {
       id,
       title: clampString(festivalForm.title, 140),
       hindiTitle: clampString(festivalForm.hindiTitle, 140),
-      date: clampString(festivalForm.date, 40),
+      date: clampString(festivalForm.date || new Date().toISOString().slice(0, 10), 40),
       time: clampString(festivalForm.time, 60),
       category: clampString(festivalForm.category, 60),
       description: clampString(festivalForm.description, 1000),
-      imageUrl: clampString(festivalForm.imageUrl, 500),
+      imageUrl: clampString(festivalForm.imageUrl || HERO_BANNER_IMAGE, 500),
       isFeatured: Boolean(festivalForm.isFeatured),
     };
     try {
-      await saveTempleMutation('upsertFestival', id, festPayload, true);
+      const savedViaExpress = await saveTempleMutation('upsertFestival', id, festPayload, true);
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'festivals', id), {
-          ...festPayload,
-          createdAt: festivalForm.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        const ref = doc(db, 'festivals', id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            title: festPayload.title,
+            hindiTitle: festPayload.hindiTitle,
+            date: festPayload.date,
+            time: festPayload.time,
+            category: festPayload.category,
+            description: festPayload.description,
+            imageUrl: festPayload.imageUrl,
+            isFeatured: festPayload.isFeatured,
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        } else {
+          await setDoc(ref, {
+            ...festPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        }
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account.');
       }
       await refreshPublicData();
       setFestivalForm({
@@ -385,9 +420,11 @@ export function AdminDashboardPage() {
 
   const handleDeleteFestival = async (id: string) => {
     try {
-      await saveTempleMutation('deleteFestival', id, {}, true);
+      const savedViaExpress = await saveTempleMutation('deleteFestival', id, {}, true);
       if (isFirebaseAdmin) {
-        await deleteDoc(doc(db, 'festivals', id)).catch(() => {});
+        await deleteDoc(doc(db, 'festivals', id)).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
       }
       await refreshPublicData();
       notify('Festival entry removed.');
@@ -406,7 +443,7 @@ export function AdminDashboardPage() {
     const isArchived = Boolean(notificationForm.isArchived);
 
     try {
-      await saveTempleMutation(
+      const savedViaExpress = await saveTempleMutation(
         'upsertNotification',
         id,
         { id, title, hindiTitle, programDate, message, isArchived },
@@ -423,7 +460,9 @@ export function AdminDashboardPage() {
             message,
             isArchived,
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         } else {
           await setDoc(ref, {
             id,
@@ -434,8 +473,12 @@ export function AdminDashboardPage() {
             isArchived,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         }
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account.');
       }
       await refreshPublicData();
       setNotificationForm({
@@ -454,7 +497,7 @@ export function AdminDashboardPage() {
 
   const handleToggleArchiveNotification = async (notif: TempleNotification) => {
     try {
-      await saveTempleMutation(
+      const savedViaExpress = await saveTempleMutation(
         'upsertNotification',
         notif.id,
         { ...notif, isArchived: !notif.isArchived },
@@ -467,18 +510,22 @@ export function AdminDashboardPage() {
           await updateDoc(ref, {
             isArchived: !notif.isArchived,
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         } else {
           await setDoc(ref, {
             id: notif.id,
             title: clampString(notif.title, 140),
             hindiTitle: clampString(notif.hindiTitle || '', 140),
-            programDate: clampString(notif.programDate, 40),
+            programDate: clampString(notif.programDate || getFutureDate(10), 40),
             message: clampString(notif.message, 600),
             isArchived: !notif.isArchived,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         }
       }
       await refreshPublicData();
@@ -490,9 +537,11 @@ export function AdminDashboardPage() {
 
   const handleDeleteNotification = async (id: string) => {
     try {
-      await saveTempleMutation('deleteNotification', id, {}, true);
+      const savedViaExpress = await saveTempleMutation('deleteNotification', id, {}, true);
       if (isFirebaseAdmin) {
-        await deleteDoc(doc(db, 'notifications', id)).catch(() => {});
+        await deleteDoc(doc(db, 'notifications', id)).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
       }
       await refreshPublicData();
       notify('Notification deleted.');
@@ -503,32 +552,36 @@ export function AdminDashboardPage() {
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const rawDuration = Number(websiteSettings.gallerySlideDuration);
+    const validDuration = ([3, 5, 6, 10, 15].includes(rawDuration) ? rawDuration : 6) as 3 | 5 | 6 | 10 | 15;
     const settingsPayload = {
-      templeName: clampString(settingsForm.templeName, 120),
-      hindiName: clampString(settingsForm.hindiName, 120),
+      templeName: clampString(settingsForm.templeName || 'Shri Prem Mandir', 120),
+      hindiName: clampString(settingsForm.hindiName || 'श्री प्रेम मंदिर', 120),
       tagline: clampString(settingsForm.tagline, 200),
-      location: clampString(settingsForm.location, 200),
+      location: clampString(settingsForm.location || 'Mataji Park Dabouli', 200),
       welcomeTitle: clampString(settingsForm.welcomeTitle, 180),
       welcomeMessage: clampString(settingsForm.welcomeMessage, 2000),
       aboutHistory: clampString(settingsForm.aboutHistory, 4000),
       darshanHours: clampString(settingsForm.darshanHours, 200),
-      contactPerson: clampString(settingsForm.contactPerson, 100),
-      mobile: clampString(settingsForm.mobile, 30),
+      contactPerson: clampString(settingsForm.contactPerson || 'Manish Sharma', 100),
+      mobile: clampString(settingsForm.mobile || '9935418739', 30),
       whatsapp: clampString(settingsForm.whatsapp, 30),
       liveDarshanYoutubeUrl: clampString(settingsForm.liveDarshanYoutubeUrl, 500),
       liveDarshanActive: Boolean(settingsForm.liveDarshanActive),
       heroImageUrl: clampString(settingsForm.heroImageUrl, 500),
       aartiBannerUrl: clampString(settingsForm.aartiBannerUrl, 500),
-      gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
+      gallerySlideDuration: validDuration,
     };
     try {
-      await saveTempleMutation('updateSettings', 'main', settingsPayload, true);
+      const savedViaExpress = await saveTempleMutation('updateSettings', 'main', settingsPayload, true);
 
       if (isFirebaseAdmin) {
         await setDoc(doc(db, 'website_settings', 'main'), {
           ...settingsPayload,
           updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
 
         const parsedBase = Number(visitorBaseInput);
         await setDoc(
@@ -543,7 +596,11 @@ export function AdminDashboardPage() {
             updatedAt: serverTimestamp(),
           },
           { merge: true }
-        ).catch(() => {});
+        ).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account.');
       }
 
       await refreshPublicData();
@@ -1279,8 +1336,9 @@ export function AdminDashboardPage() {
                 <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-center gap-4">
                     <div className="w-24 h-16 bg-[#2B070D] overflow-hidden shrink-0 border border-[#C59B38]/30">
-                      <img
+                      <ResolvedImg
                         src={f.imageUrl || HERO_BANNER_IMAGE}
+                        fallbackSrc={HERO_BANNER_IMAGE}
                         alt={f.title}
                         loading="lazy"
                         className="w-full h-full object-cover"
@@ -1644,8 +1702,9 @@ export function AdminDashboardPage() {
                   className="border border-[#C59B38]/35 bg-[#FBF7EE] overflow-hidden flex flex-col"
                 >
                   <div className="aspect-[16/9] bg-[#2B070D] overflow-hidden">
-                    <img
+                    <ResolvedImg
                       src={banner.url}
+                      fallbackSrc={HERO_BANNER_IMAGE}
                       alt={banner.label}
                       loading="lazy"
                       className="w-full h-full object-cover"

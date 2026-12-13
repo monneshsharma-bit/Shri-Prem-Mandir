@@ -74,6 +74,7 @@ import {
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
+import { ResolvedImg } from '../utils/mediaAssets';
 
 const futureDate = (daysAhead: number) =>
   new Date(Date.now() + daysAhead * 86400000).toISOString().slice(0, 10);
@@ -97,7 +98,11 @@ export function HomePage() {
     saveTempleMutation,
   } = useTemple();
 
-  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+  const isFirebaseAdmin = Boolean(
+    auth.currentUser &&
+      auth.currentUser.emailVerified &&
+      isAuthorizedAdminEmail(auth.currentUser.email)
+  );
 
   const [showOldNotifications, setShowOldNotifications] = useState(false);
 
@@ -436,13 +441,13 @@ export function HomePage() {
             title: clampString(baseTitle || 'Temple Wallpaper Slide', 120),
             album: 'Temple Chronicles',
             caption: 'Hero Wallpaper Slideshow',
-            imageUrl: uploaded.url,
-            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-            fileHash: uploaded.fileHash || item.fileHash,
-            sortOrder: selectedSlideIds.length + i + 1,
+            imageUrl: clampString(uploaded.url, 600),
+            thumbnailUrl: clampString(uploaded.thumbUrl || uploaded.url, 600),
+            fileHash: clampString(uploaded.fileHash || item.fileHash, 80),
+            sortOrder: Math.min(100000, Math.max(0, selectedSlideIds.length + i + 1)),
             fileSize: uploaded.size,
-            mimeType: uploaded.mimeType,
-            sourceDevice: device,
+            mimeType: clampString(uploaded.mimeType || item.file.type || 'image/webp', 80),
+            sourceDevice: clampString(device, 40),
             status: 'approved',
             isSliderFeatured: true,
             uploadedBy: uid,
@@ -457,12 +462,19 @@ export function HomePage() {
       }
 
       // 2. Always persist across BOTH Admin 1 and OTP Admin 2 via backend temple state
+      const validDuration: SlideDurationSeconds = ([3, 5, 6, 10, 15] as SlideDurationSeconds[]).includes(
+        slideSpeedSec
+      )
+        ? slideSpeedSec
+        : 6;
       const selectedSet = new Set(selectedSlideIds);
       let nonFeaturedCursor = selectedSlideIds.length + uploadedNewPhotos.length + 1;
+      let anyExpressSaved = false;
+
       for (const photo of approvedPhotos) {
         const isSel = selectedSet.has(photo.id);
         const nextOrder = isSel ? selectedSlideIds.indexOf(photo.id) + 1 : nonFeaturedCursor++;
-        await saveTempleMutation(
+        const ok = await saveTempleMutation(
           'upsertGalleryPhoto',
           photo.id,
           {
@@ -473,14 +485,16 @@ export function HomePage() {
           },
           true
         );
+        if (ok) anyExpressSaved = true;
       }
       for (const photo of uploadedNewPhotos) {
-        await saveTempleMutation(
+        const ok = await saveTempleMutation(
           'upsertGalleryPhoto',
           photo.id,
           photo as unknown as Record<string, unknown>,
           true
         );
+        if (ok) anyExpressSaved = true;
       }
 
       const firstSelectedPhoto =
@@ -492,14 +506,15 @@ export function HomePage() {
         500
       );
 
-      await saveTempleMutation(
+      const settingsSavedExpress = await saveTempleMutation(
         'updateSettings',
         'main',
-        { heroImageUrl: primaryHeroUrl, gallerySlideDuration: slideSpeedSec },
+        { heroImageUrl: primaryHeroUrl, gallerySlideDuration: validDuration },
         true
       );
+      if (settingsSavedExpress) anyExpressSaved = true;
 
-      // 3. Also sync Firestore when signed in as Firebase Primary Admin 1
+      // 3. Also sync Firestore when signed in as verified Firebase Admin
       if (isFirebaseAdmin) {
         try {
           const existingSnap = await getDocs(collection(db, 'gallery'));
@@ -517,8 +532,8 @@ export function HomePage() {
                 : selectedSlideIds.length + uploadedNewPhotos.length + idx + 1;
               batch.set(doc(db, 'gallery', def.id), {
                 id: def.id,
-                title: clampString(def.title, 120),
-                album: clampString(def.album, 80),
+                title: clampString(def.title || 'Temple Photograph', 120),
+                album: clampString(def.album || 'Temple Chronicles', 80),
                 caption: clampString(def.caption || '', 400),
                 imageUrl: clampString(def.imageUrl, 600),
                 thumbnailUrl: clampString(def.thumbnailUrl || def.imageUrl, 600),
@@ -555,8 +570,8 @@ export function HomePage() {
                 if (fallback) {
                   batch.set(doc(db, 'gallery', fallback.id), {
                     id: fallback.id,
-                    title: clampString(fallback.title, 120),
-                    album: clampString(fallback.album, 80),
+                    title: clampString(fallback.title || 'Temple Photograph', 120),
+                    album: clampString(fallback.album || 'Temple Chronicles', 80),
                     caption: clampString(fallback.caption || '', 400),
                     imageUrl: clampString(fallback.imageUrl, 600),
                     thumbnailUrl: clampString(fallback.thumbnailUrl || fallback.imageUrl, 600),
@@ -582,29 +597,33 @@ export function HomePage() {
           });
 
           batch.set(doc(db, 'website_settings', 'main'), {
-            templeName: clampString(websiteSettings.templeName, 120),
-            hindiName: clampString(websiteSettings.hindiName, 120),
+            templeName: clampString(websiteSettings.templeName || 'Shri Prem Mandir', 120),
+            hindiName: clampString(websiteSettings.hindiName || 'श्री प्रेम मंदिर', 120),
             tagline: clampString(websiteSettings.tagline, 200),
-            location: clampString(websiteSettings.location, 200),
+            location: clampString(websiteSettings.location || 'Mataji Park Dabouli', 200),
             welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
             welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
             aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
             darshanHours: clampString(websiteSettings.darshanHours, 200),
-            contactPerson: clampString(websiteSettings.contactPerson, 100),
-            mobile: clampString(websiteSettings.mobile, 30),
+            contactPerson: clampString(websiteSettings.contactPerson || 'Manish Sharma', 100),
+            mobile: clampString(websiteSettings.mobile || '9935418739', 30),
             whatsapp: clampString(websiteSettings.whatsapp, 30),
             liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
             liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
             heroImageUrl: primaryHeroUrl,
             aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500),
-            gallerySlideDuration: slideSpeedSec,
+            gallerySlideDuration: validDuration,
             updatedAt: serverTimestamp(),
           });
 
           await batch.commit();
-        } catch {
-          // Backend persistent overlay already saved slideshow update
+        } catch (fsErr) {
+          if (!anyExpressSaved) throw fsErr;
         }
+      } else if (!anyExpressSaved) {
+        throw new Error(
+          'Please sign in with an authorized Mandir Gmail account to save wallpaper slides.'
+        );
       }
       setWallpaperUploadPct(100);
       await refreshPublicData();
@@ -749,18 +768,18 @@ export function HomePage() {
             title: clampString(baseTitle || 'Temple Photograph', 120),
             album: 'Temple Chronicles',
             caption: 'Published to Latest Photos & Temple Gallery',
-            imageUrl: uploaded.url,
-            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-            fileHash: uploaded.fileHash || item.fileHash,
-            sortOrder: Math.max(0, minOrder - (targets.length - i)),
+            imageUrl: clampString(uploaded.url, 600),
+            thumbnailUrl: clampString(uploaded.thumbUrl || uploaded.url, 600),
+            fileHash: clampString(uploaded.fileHash || item.fileHash, 80),
+            sortOrder: Math.min(100000, Math.max(0, minOrder - (targets.length - i))),
             fileSize: uploaded.size,
-            mimeType: uploaded.mimeType,
-            sourceDevice: device,
+            mimeType: clampString(uploaded.mimeType || item.file.type || 'image/webp', 80),
+            sourceDevice: clampString(device, 40),
             status: 'approved',
             isSliderFeatured: false,
             uploadedBy: uid,
           };
-          await saveTempleMutation(
+          const savedViaExpress = await saveTempleMutation(
             'upsertGalleryPhoto',
             photoId,
             newPhoto as unknown as Record<string, unknown>,
@@ -771,7 +790,13 @@ export function HomePage() {
               ...newPhoto,
               createdAt: serverTimestamp(),
               updatedAt: serverTimestamp(),
-            }).catch(() => {});
+            }).catch((fsErr) => {
+              if (!savedViaExpress) throw fsErr;
+            });
+          } else if (!savedViaExpress) {
+            throw new Error(
+              'Please sign in with an authorized Mandir Gmail account to save photos.'
+            );
           }
 
           setStagedLatestFiles((prev) =>
@@ -820,11 +845,12 @@ export function HomePage() {
       10
     );
 
+    const nextOrder = Math.max(0, minOrder - 1);
     try {
-      await saveTempleMutation(
+      const savedViaExpress = await saveTempleMutation(
         'upsertGalleryPhoto',
         photoId,
-        { sortOrder: minOrder - 1, status: 'approved', isUpdateOnly: true },
+        { sortOrder: nextOrder, status: 'approved', isUpdateOnly: true },
         true
       );
       if (isFirebaseAdmin) {
@@ -832,19 +858,30 @@ export function HomePage() {
         const snap = await getDoc(ref).catch(() => null);
         if (snap && snap.exists()) {
           await updateDoc(ref, {
-            sortOrder: minOrder - 1,
+            sortOrder: nextOrder,
             status: 'approved',
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         } else {
           await setDoc(ref, {
-            ...target,
-            sortOrder: minOrder - 1,
+            id: target.id,
+            title: clampString(target.title || 'Temple Photograph', 120),
+            album: clampString(target.album || 'Temple Chronicles', 80),
+            caption: clampString(target.caption || '', 400),
+            imageUrl: clampString(target.imageUrl, 600),
+            thumbnailUrl: clampString(target.thumbnailUrl || target.imageUrl, 600),
+            sortOrder: nextOrder,
+            sourceDevice: clampString(target.sourceDevice || 'Temple Archive', 40),
             status: 'approved',
+            isSliderFeatured: Boolean(target.isSliderFeatured),
             uploadedBy: target.uploadedBy || activeAdminProfile.uid,
             createdAt: target.createdAt || serverTimestamp(),
             updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
         }
       }
       await refreshPublicData();
@@ -864,8 +901,8 @@ export function HomePage() {
   const handleSaveFestival = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin) return;
-    const cleanTitle = clampString(festivalForm.title, 140);
-    if (!cleanTitle) return;
+    const cleanTitle = clampString(festivalForm.title.trim(), 140);
+    if (cleanTitle.length < 2) return;
 
     setFestivalSaving(true);
     const id = festivalForm.id ? sanitizeId(festivalForm.id) : generateRecordId('FEST');
@@ -873,7 +910,7 @@ export function HomePage() {
       id,
       title: cleanTitle,
       hindiTitle: clampString(festivalForm.hindiTitle, 140),
-      date: clampString(festivalForm.date, 40),
+      date: clampString(festivalForm.date || new Date().toISOString().slice(0, 10), 40),
       time: clampString(festivalForm.time || '06:00 AM – 09:00 PM', 60),
       category: clampString(festivalForm.category || 'Temple Utsav', 60),
       description: clampString(festivalForm.description, 1000),
@@ -881,13 +918,35 @@ export function HomePage() {
       isFeatured: Boolean(festivalForm.isFeatured),
     };
     try {
-      await saveTempleMutation('upsertFestival', id, festPayload, true);
+      const savedViaExpress = await saveTempleMutation('upsertFestival', id, festPayload, true);
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'festivals', id), {
-          ...festPayload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        const ref = doc(db, 'festivals', id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            title: festPayload.title,
+            hindiTitle: festPayload.hindiTitle,
+            date: festPayload.date,
+            time: festPayload.time,
+            category: festPayload.category,
+            description: festPayload.description,
+            imageUrl: festPayload.imageUrl,
+            isFeatured: festPayload.isFeatured,
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        } else {
+          await setDoc(ref, {
+            ...festPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        }
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Gmail account to save festivals.');
       }
       setFestivalForm({
         id: '',
@@ -912,9 +971,11 @@ export function HomePage() {
   const handleDeleteFestival = async (id: string) => {
     if (!isAdmin) return;
     try {
-      await saveTempleMutation('deleteFestival', id, {}, true);
+      const savedViaExpress = await saveTempleMutation('deleteFestival', id, {}, true);
       if (isFirebaseAdmin) {
-        await deleteDoc(doc(db, 'festivals', id)).catch(() => {});
+        await deleteDoc(doc(db, 'festivals', id)).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
       }
       setConfirmDeleteFestId(null);
       await refreshPublicData();
@@ -927,28 +988,49 @@ export function HomePage() {
   const handleSaveNotification = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isAdmin) return;
-    const cleanTitle = clampString(notifForm.title, 160);
-    const cleanMessage = clampString(notifForm.message, 1000);
-    if (!cleanTitle || !cleanMessage) return;
+    const cleanTitle = clampString(notifForm.title.trim(), 140);
+    const cleanMessage = clampString(notifForm.message.trim(), 600);
+    if (cleanTitle.length < 2 || cleanMessage.length < 2) return;
 
     setNotifSaving(true);
     const id = notifForm.id ? sanitizeId(notifForm.id) : generateRecordId('NOTIF');
     const notifPayload = {
       id,
       title: cleanTitle,
-      hindiTitle: clampString(notifForm.hindiTitle, 160),
-      programDate: clampString(notifForm.programDate, 40),
+      hindiTitle: clampString(notifForm.hindiTitle, 140),
+      programDate: clampString(notifForm.programDate || futureDate(10), 40),
       message: cleanMessage,
       isArchived: Boolean(notifForm.isArchived),
     };
     try {
-      await saveTempleMutation('upsertNotification', id, notifPayload, true);
+      const savedViaExpress = await saveTempleMutation('upsertNotification', id, notifPayload, true);
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'notifications', id), {
-          ...notifPayload,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        const ref = doc(db, 'notifications', id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            title: notifPayload.title,
+            hindiTitle: notifPayload.hindiTitle,
+            programDate: notifPayload.programDate,
+            message: notifPayload.message,
+            isArchived: notifPayload.isArchived,
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        } else {
+          await setDoc(ref, {
+            ...notifPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        }
+      } else if (!savedViaExpress) {
+        throw new Error(
+          'Please sign in with an authorized Mandir Gmail account to save notifications.'
+        );
       }
       setNotifForm({
         id: '',
@@ -970,18 +1052,36 @@ export function HomePage() {
   const handleToggleNotifArchive = async (n: TempleNotification) => {
     if (!isAdmin) return;
     try {
-      await saveTempleMutation(
+      const savedViaExpress = await saveTempleMutation(
         'upsertNotification',
         n.id,
         { ...n, isArchived: !n.isArchived },
         true
       );
       if (isFirebaseAdmin) {
-        await setDoc(doc(db, 'notifications', n.id), {
-          ...n,
-          isArchived: !n.isArchived,
-          updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        const ref = doc(db, 'notifications', n.id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            isArchived: !n.isArchived,
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        } else {
+          await setDoc(ref, {
+            id: n.id,
+            title: clampString(n.title, 140),
+            hindiTitle: clampString(n.hindiTitle || '', 140),
+            programDate: clampString(n.programDate || futureDate(10), 40),
+            message: clampString(n.message, 600),
+            isArchived: !n.isArchived,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch((fsErr) => {
+            if (!savedViaExpress) throw fsErr;
+          });
+        }
       }
       await refreshPublicData();
     } catch (err) {
@@ -992,9 +1092,11 @@ export function HomePage() {
   const handleDeleteNotification = async (id: string) => {
     if (!isAdmin) return;
     try {
-      await saveTempleMutation('deleteNotification', id, {}, true);
+      const savedViaExpress = await saveTempleMutation('deleteNotification', id, {}, true);
       if (isFirebaseAdmin) {
-        await deleteDoc(doc(db, 'notifications', id)).catch(() => {});
+        await deleteDoc(doc(db, 'notifications', id)).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
       }
       setConfirmDeleteNotifId(null);
       await refreshPublicData();
@@ -1026,7 +1128,7 @@ export function HomePage() {
             const galleryUrl = e.dataTransfer.getData('text/spm-gallery-url');
             if (galleryUrl) {
               const isDefaultSlide = !activeSlide || activeSlide.id === 'hero-default';
-              replaceWebsiteImage({
+              void replaceWebsiteImage({
                 slotId: isDefaultSlide ? 'setting-heroImageUrl' : `gallery-${activeSlide.id}`,
                 targetType: isDefaultSlide ? 'setting' : 'gallery',
                 targetId: isDefaultSlide ? 'heroImageUrl' : activeSlide.id,
@@ -1036,6 +1138,10 @@ export function HomePage() {
                 newUrl: galleryUrl,
                 thumbnailUrl:
                   e.dataTransfer.getData('text/spm-gallery-thumb') || galleryUrl,
+              }).catch((dropErr) => {
+                setLatestError(
+                  dropErr instanceof Error ? dropErr.message : 'Unable to update hero slide.'
+                );
               });
             }
           }
@@ -1045,9 +1151,10 @@ export function HomePage() {
           {sliderSlides.map((slide, idx) => {
             const isCurrent = idx === slideIndex % sliderSlides.length;
             return (
-              <img
+              <ResolvedImg
                 key={slide.id}
                 src={slide.imageUrl}
+                fallbackSrc={HERO_BANNER_IMAGE}
                 alt={slide.title}
                 referrerPolicy="no-referrer"
                 className={`absolute inset-0 w-full h-full object-cover transition-all ease-out ${
@@ -1292,8 +1399,9 @@ export function HomePage() {
           </div>
           <div className="lg:col-span-5 flex flex-col">
             <div className="flex-1 min-h-[280px] border border-[#C59B38]/40 bg-[#2B070D] p-2">
-              <img
+              <ResolvedImg
                 src={websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE}
+                fallbackSrc={EVENING_AARTI_IMAGE}
                 alt={t(
                   language,
                   'Evening Sandhya Aarti at Shri Prem Mandir',

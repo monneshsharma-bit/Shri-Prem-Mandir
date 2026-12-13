@@ -21,6 +21,7 @@ import {
 } from '../firebase';
 import { useTemple } from '../context/TempleContext';
 import { formatFileSize, uploadMediaWithProgress, validateMediaFile } from '../utils/mediaUpload';
+import { useResolvedMediaUrl } from '../utils/mediaAssets';
 import { t } from '../data/translations';
 
 export function AccountSettingsPage() {
@@ -225,7 +226,10 @@ export function AccountSettingsPage() {
     navigate('/login', { replace: true });
   };
 
-  const activeAvatarSrc = avatarPreviewUrl || activeAdminProfile?.photoURL || '';
+  const { resolvedUrl: resolvedProfilePhotoUrl } = useResolvedMediaUrl(
+    activeAdminProfile?.photoURL || ''
+  );
+  const activeAvatarSrc = avatarPreviewUrl || resolvedProfilePhotoUrl || '';
   const initials =
     (displayName || activeAdminProfile?.displayName || 'MA')
       .trim()

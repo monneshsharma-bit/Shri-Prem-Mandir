@@ -1,10 +1,10 @@
+import { auth, isAuthorizedAdminEmail } from '../firebase';
 import {
-  deleteObject,
-  getDownloadURL,
-  ref as storageRef,
-  uploadBytesResumable,
-} from 'firebase/storage';
-import { auth, isAuthorizedAdminEmail, storage } from '../firebase';
+  deleteMediaAssetIfOwned,
+  MAX_VIDEO_FIRESTORE_BYTES,
+  saveMediaAssetToFirestore,
+} from './mediaAssets';
+import { clampString } from './templeUtils';
 
 export const MAX_MEDIA_FILE_BYTES = 150 * 1024 * 1024; // 150 MB
 const CHUNK_SIZE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB per chunk (avoids proxy/Cloud Run body limit)
@@ -107,14 +107,18 @@ export async function computeFileFingerprint(file: File): Promise<string> {
     if (typeof crypto !== 'undefined' && crypto.subtle && typeof file.arrayBuffer === 'function') {
       const buf = await file.arrayBuffer();
       const digest = await crypto.subtle.digest('SHA-256', buf);
-      return Array.from(new Uint8Array(digest))
+      const hex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, '0'))
         .join('');
+      return clampString(hex, 80);
     }
   } catch {
     // Fallback below
   }
-  return `fallback-${file.name.toLowerCase()}-${file.size}-${file.lastModified}`;
+  return clampString(
+    `fb-${file.size}-${file.lastModified}-${file.name.toLowerCase().replace(/[^a-z0-9._-]/g, '_')}`,
+    80
+  );
 }
 
 export async function optimizeImageFile(
@@ -304,7 +308,7 @@ function sleep(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
-async function isExpressUploadAvailable(): Promise<boolean> {
+export async function isExpressUploadAvailable(): Promise<boolean> {
   if (cachedExpressHealth && Date.now() - cachedExpressHealth.checkedAt < 25000) {
     return cachedExpressHealth.ok;
   }
@@ -314,47 +318,16 @@ async function isExpressUploadAvailable(): Promise<boolean> {
     const res = await fetch('/api/media/health', { signal: controller.signal });
     window.clearTimeout(timer);
     const ctype = res.headers.get('content-type') || '';
-    const ok = res.ok && ctype.includes('application/json') && Boolean(((await res.json()) as { ok?: boolean })?.ok);
+    const ok =
+      res.ok &&
+      ctype.includes('application/json') &&
+      Boolean(((await res.json()) as { ok?: boolean })?.ok);
     cachedExpressHealth = { ok, checkedAt: Date.now() };
     return ok;
   } catch {
     cachedExpressHealth = { ok: false, checkedAt: Date.now() };
     return false;
   }
-}
-
-function safeStorageFilename(file: File): string {
-  const clean = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-  return `${stamp}_${clean.slice(-80) || 'media'}`;
-}
-
-async function uploadFileToFirebaseStorage(
-  file: File,
-  folderPath: string,
-  onProgress?: (pct: number) => void
-): Promise<string> {
-  const cleanFolder = folderPath.replace(/^\/+|\/+$/g, '') || 'temple_media/media';
-  const fileRef = storageRef(storage, `${cleanFolder}/${safeStorageFilename(file)}`);
-  const task = uploadBytesResumable(fileRef, file, {
-    contentType: file.type || 'application/octet-stream',
-    cacheControl: 'public, max-age=31536000',
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    task.on(
-      'state_changed',
-      (snap) => {
-        if (onProgress && snap.totalBytes > 0) {
-          onProgress(Math.min(99, Math.round((snap.bytesTransferred / snap.totalBytes) * 100)));
-        }
-      },
-      (err) => reject(err),
-      () => resolve()
-    );
-  });
-
-  return getDownloadURL(task.snapshot.ref);
 }
 
 function sendXhrForm(
@@ -565,22 +538,48 @@ export async function uploadMediaWithProgress(
   file: File,
   thumbnailFile: File | null,
   onProgress: (pct: number) => void,
-  folderPath = 'temple_media/media'
+  _folderPath = 'temple_media/media'
 ): Promise<UploadedMediaResult> {
-  const { token } = await resolveAdminBearerToken();
-
   const kind = detectMediaKind(file);
   if (!kind) {
-    throw new Error(`Unsupported file format (${file.name}). Allowed: JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV.`);
+    throw new Error(
+      `Unsupported file format (${file.name}). Allowed: JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV.`
+    );
   }
 
   const fileHash = await computeFileFingerprint(file);
-  const uploadFile = kind === 'image' ? await optimizeImageFile(file) : file;
-  const optimizedFromSize = uploadFile.size < file.size ? file.size : undefined;
+  const currentUser = auth.currentUser;
+  const isFirebaseAdmin = Boolean(
+    currentUser && isAuthorizedAdminEmail(currentUser.email) && currentUser.emailVerified
+  );
 
-  // Tier 1: Direct Express Backend Storage (/api/media/*) — immediate, reliable across Admin 1 & OTP Admin 2, zero CORS stalls
+  // Primary Free Permanent Storage for all images when signed in via Firebase Admin:
+  // Stores optimized photo in Firestore media_assets so it works identically on both Netlify & preview.
+  if (kind === 'image' && isFirebaseAdmin) {
+    const saved = await saveMediaAssetToFirestore({
+      file,
+      kind: 'image',
+      fileHash,
+      onProgress,
+    });
+    return {
+      url: saved.url,
+      thumbUrl: saved.url,
+      kind: 'image',
+      mimeType: saved.mimeType,
+      size: saved.size,
+      fileHash,
+      optimizedFromSize: saved.optimizedFromSize,
+    };
+  }
+
   const expressUp = await isExpressUploadAvailable();
+
   if (expressUp) {
+    const { token } = await resolveAdminBearerToken();
+    const uploadFile = kind === 'image' ? await optimizeImageFile(file) : file;
+    const optimizedFromSize = uploadFile.size < file.size ? file.size : undefined;
+
     const primary =
       uploadFile.size > CHUNK_UPLOAD_THRESHOLD_BYTES
         ? await uploadFileInChunks(uploadFile, token, onProgress)
@@ -610,41 +609,59 @@ export async function uploadMediaWithProgress(
     };
   }
 
-  // Tier 2: Firebase Cloud Storage fallback when backend Express server is unavailable
-  if (auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email)) {
-    const storageFolder =
-      folderPath || (kind === 'video' ? 'temple_media/videos' : 'temple_media/images');
-    const primaryUrl = await uploadFileToFirebaseStorage(uploadFile, storageFolder, onProgress);
-
-    let thumbUrl = kind === 'image' ? primaryUrl : '';
-    if (thumbnailFile) {
-      try {
-        thumbUrl = await uploadFileToFirebaseStorage(thumbnailFile, 'temple_media/thumbs');
-      } catch {
-        // Optional thumbnail failure must not block primary upload
+  if (kind === 'video' && isFirebaseAdmin) {
+    if (file.size <= MAX_VIDEO_FIRESTORE_BYTES) {
+      const savedVideo = await saveMediaAssetToFirestore({
+        file,
+        kind: 'video',
+        fileHash,
+        onProgress,
+      });
+      let thumbUrl = '';
+      if (thumbnailFile) {
+        try {
+          const thumbHash = await computeFileFingerprint(thumbnailFile);
+          const savedThumb = await saveMediaAssetToFirestore({
+            file: thumbnailFile,
+            kind: 'image',
+            fileHash: thumbHash,
+          });
+          thumbUrl = savedThumb.url;
+        } catch {
+          // Optional thumbnail failure must not block primary upload
+        }
       }
+      return {
+        url: savedVideo.url,
+        thumbUrl,
+        kind: 'video',
+        mimeType: savedVideo.mimeType,
+        size: savedVideo.size,
+        fileHash,
+      };
     }
 
-    onProgress(100);
-    return {
-      url: primaryUrl,
-      thumbUrl,
-      kind,
-      mimeType: uploadFile.type || file.type || (kind === 'image' ? 'image/jpeg' : 'video/mp4'),
-      size: uploadFile.size,
-      fileHash,
-      optimizedFromSize,
-    };
+    throw new Error(
+      'Large video files require an upload server, while free web hosting directly supports all photos and YouTube video links. Please paste a free YouTube video link in Video / Aarti settings.'
+    );
   }
 
   throw new Error(
-    'Unable to reach temple media upload server. Please ensure you are signed in as an authorized Mandir Admin and try again.'
+    'Please sign in with an authorized Mandir Admin Gmail account (verified email) and try again.'
   );
 }
 
 export async function deleteRemoteMediaIfOwned(url: string): Promise<void> {
   if (!url) return;
+
+  if (url.startsWith('/spm-media/')) {
+    await deleteMediaAssetIfOwned(url);
+    return;
+  }
+
   if (url.startsWith('/uploads/media/')) {
+    const expressUp = await isExpressUploadAvailable();
+    if (!expressUp) return;
     const { token } = await resolveAdminBearerToken();
     const filename = url.split('/').pop();
     if (filename) {
@@ -656,16 +673,6 @@ export async function deleteRemoteMediaIfOwned(url: string): Promise<void> {
           'X-Requested-With': 'ShriPremMandir',
         },
       }).catch(() => {});
-    }
-    return;
-  }
-
-  if (url.includes('firebasestorage.googleapis.com') || url.includes('.firebasestorage.app')) {
-    try {
-      const objRef = storageRef(storage, url);
-      await deleteObject(objRef);
-    } catch {
-      // Ignore storage cleanup error
     }
   }
 }

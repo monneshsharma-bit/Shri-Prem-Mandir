@@ -47,6 +47,7 @@ import {
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
+import { ResolvedImg, ResolvedVideo } from '../utils/mediaAssets';
 import { t } from '../data/translations';
 
 type MediaFilterTab = 'all' | 'photos' | 'videos';
@@ -89,7 +90,11 @@ export function PhotoGalleryPage() {
     refreshPublicData,
   } = useTemple();
 
-  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+  const isFirebaseAdmin = Boolean(
+    auth.currentUser &&
+      auth.currentUser.emailVerified &&
+      isAuthorizedAdminEmail(auth.currentUser.email)
+  );
 
   const slideDurationSec: SlideDurationSeconds = websiteSettings.gallerySlideDuration || 6;
 
@@ -341,24 +346,30 @@ export function PhotoGalleryPage() {
             .slice(0, 80);
           const id = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
 
+          const safeAlbumRaw = (uploadAlbum || 'Temple Chronicles').trim();
+          const safeAlbum = clampString(
+            safeAlbumRaw.length >= 2 ? safeAlbumRaw : 'Temple Chronicles',
+            80
+          );
+
           if (uploaded.kind === 'image') {
             const docData: GalleryPhoto = {
               id,
               title: clampString(baseTitle || 'Temple Photograph', 120),
-              album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+              album: safeAlbum,
               caption: '',
-              imageUrl: uploaded.url,
-              thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-              fileHash: uploaded.fileHash || item.fileHash,
-              sortOrder: maxOrder,
+              imageUrl: clampString(uploaded.url, 600),
+              thumbnailUrl: clampString(uploaded.thumbUrl || uploaded.url, 600),
+              fileHash: clampString(uploaded.fileHash || item.fileHash, 80),
+              sortOrder: Math.min(100000, Math.max(0, maxOrder)),
               fileSize: uploaded.size,
-              mimeType: uploaded.mimeType,
-              sourceDevice: device,
+              mimeType: clampString(uploaded.mimeType || item.file.type || 'image/webp', 80),
+              sourceDevice: clampString(device, 40),
               status: 'approved',
               isSliderFeatured: false,
               uploadedBy: uid,
             };
-            await saveTempleMutation(
+            const savedViaExpress = await saveTempleMutation(
               'upsertGalleryPhoto',
               id,
               docData as unknown as Record<string, unknown>,
@@ -369,25 +380,31 @@ export function PhotoGalleryPage() {
                 ...docData,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
-              }).catch(() => {});
+              }).catch((fsErr) => {
+                if (!savedViaExpress) throw fsErr;
+              });
+            } else if (!savedViaExpress) {
+              throw new Error(
+                'Please sign in with an authorized Mandir Gmail account to save photos.'
+              );
             }
           } else {
             const docData: GalleryVideo = {
               id,
               title: clampString(baseTitle || 'Temple Video', 120),
-              album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+              album: safeAlbum,
               description: '',
-              videoUrl: uploaded.url,
+              videoUrl: clampString(uploaded.url, 600),
               youtubeUrl: '',
-              thumbnailUrl: uploaded.thumbUrl || EVENING_AARTI_IMAGE,
-              sortOrder: maxOrder,
+              thumbnailUrl: clampString(uploaded.thumbUrl || EVENING_AARTI_IMAGE, 600),
+              sortOrder: Math.min(100000, Math.max(0, maxOrder)),
               fileSize: uploaded.size,
-              mimeType: uploaded.mimeType,
+              mimeType: clampString(uploaded.mimeType || item.file.type || 'video/mp4', 80),
               loopPlayback: true,
               status: 'approved',
               uploadedBy: uid,
             };
-            await saveTempleMutation(
+            const savedViaExpress = await saveTempleMutation(
               'upsertGalleryVideo',
               id,
               docData as unknown as Record<string, unknown>,
@@ -398,7 +415,13 @@ export function PhotoGalleryPage() {
                 ...docData,
                 createdAt: serverTimestamp(),
                 updatedAt: serverTimestamp(),
-              }).catch(() => {});
+              }).catch((fsErr) => {
+                if (!savedViaExpress) throw fsErr;
+              });
+            } else if (!savedViaExpress) {
+              throw new Error(
+                'Please sign in with an authorized Mandir Gmail account to save videos.'
+              );
             }
           }
 
@@ -604,29 +627,38 @@ export function PhotoGalleryPage() {
 
   const handleDurationChange = async (seconds: SlideDurationSeconds) => {
     if (!isAdmin) return;
+    const validDuration: SlideDurationSeconds = SLIDE_DURATIONS.includes(seconds) ? seconds : 6;
     setSavingDuration(true);
+    setGalleryUploadErr('');
     try {
-      await saveTempleMutation('updateSettings', 'main', { gallerySlideDuration: seconds }, true);
+      const savedViaExpress = await saveTempleMutation(
+        'updateSettings',
+        'main',
+        { gallerySlideDuration: validDuration },
+        true
+      );
       if (isFirebaseAdmin) {
         await setDoc(doc(db, 'website_settings', 'main'), {
-          templeName: clampString(websiteSettings.templeName, 120),
-          hindiName: clampString(websiteSettings.hindiName, 120),
+          templeName: clampString(websiteSettings.templeName || 'Shri Prem Mandir', 120),
+          hindiName: clampString(websiteSettings.hindiName || 'श्री प्रेम मंदिर', 120),
           tagline: clampString(websiteSettings.tagline, 200),
-          location: clampString(websiteSettings.location, 200),
+          location: clampString(websiteSettings.location || 'Mataji Park Dabouli', 200),
           welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
           welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
           aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
           darshanHours: clampString(websiteSettings.darshanHours, 200),
-          contactPerson: clampString(websiteSettings.contactPerson, 100),
-          mobile: clampString(websiteSettings.mobile, 30),
+          contactPerson: clampString(websiteSettings.contactPerson || 'Manish Sharma', 100),
+          mobile: clampString(websiteSettings.mobile || '9935418739', 30),
           whatsapp: clampString(websiteSettings.whatsapp, 30),
           liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
           liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
           heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
           aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
-          gallerySlideDuration: seconds,
+          gallerySlideDuration: validDuration,
           updatedAt: serverTimestamp(),
-        }).catch(() => {});
+        }).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
       }
       await refreshPublicData();
     } catch (err) {
@@ -1090,7 +1122,7 @@ export function PhotoGalleryPage() {
             }`}
           >
             {currentItem.kind === 'photo' ? (
-              <img
+              <ResolvedImg
                 key={currentItem.id}
                 src={currentItem.imageUrl}
                 alt={currentItem.title}
@@ -1099,7 +1131,7 @@ export function PhotoGalleryPage() {
               />
             ) : currentItem.videoUrl ? (
               <div className="relative w-full h-full flex items-center justify-center">
-                <video
+                <ResolvedVideo
                   ref={videoRef}
                   key={currentItem.id}
                   src={currentItem.videoUrl}
@@ -1364,15 +1396,13 @@ export function PhotoGalleryPage() {
                         className="w-full h-full group-hover:scale-105 transition-transform duration-300"
                       />
                     ) : (
-                      <img
+                      <ResolvedImg
                         src={item.thumbnailUrl}
+                        fallbackSrc={EVENING_AARTI_IMAGE}
                         alt={item.title}
                         loading="lazy"
                         decoding="async"
                         referrerPolicy="no-referrer"
-                        onError={(e) => {
-                          e.currentTarget.src = EVENING_AARTI_IMAGE;
-                        }}
                         className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                       />
                     )}

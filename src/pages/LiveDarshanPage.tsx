@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { Clock, Flame, Video } from 'lucide-react';
 import { useTemple } from '../context/TempleContext';
 import { AdminImageControl } from '../components/AdminImageControl';
+import { ResolvedImg } from '../utils/mediaAssets';
 import { toYoutubeEmbedUrl } from '../utils/templeUtils';
 import { DEFAULT_WEBSITE_SETTINGS, HERO_BANNER_IMAGE } from '../data/templeDefaults';
 import { AARTI_HI_MAP, DEFAULT_SETTINGS_HI, t } from '../data/translations';
@@ -60,8 +61,9 @@ export function LiveDarshanPage() {
             />
           ) : (
             <div className="relative w-full h-full">
-              <img
+              <ResolvedImg
                 src={liveDarshanBannerUrl}
+                fallbackSrc={HERO_BANNER_IMAGE}
                 alt={displayName}
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover opacity-65"

@@ -52,10 +52,26 @@ export function OnlineDonationPage() {
   const [errorMsg, setErrorMsg] = useState('');
 
   useEffect(() => {
-    fetch('/api/payments/status')
-      .then((r) => r.json())
-      .then((data: GatewayStatus) => setGatewayStatus(data))
-      .catch(() =>
+    let active = true;
+    import('../utils/mediaUpload')
+      .then(({ isExpressUploadAvailable }) => isExpressUploadAvailable())
+      .then((expressUp) => {
+        if (!expressUp) {
+          throw new Error('Static host');
+        }
+        return fetch('/api/payments/status').then((r) => {
+          const ct = r.headers.get('content-type') || '';
+          if (!r.ok || !ct.includes('application/json')) {
+            throw new Error('Non-JSON payment status');
+          }
+          return r.json();
+        });
+      })
+      .then((data: GatewayStatus) => {
+        if (active) setGatewayStatus(data);
+      })
+      .catch(() => {
+        if (!active) return;
         setGatewayStatus({
           liveEnabled: true,
           provider: 'direct_upi_qr',
@@ -63,9 +79,14 @@ export function OnlineDonationPage() {
           supportedChannels: ['Paytm', 'UPI', 'Google Pay', 'PhonePe', 'Card'],
           message:
             'Direct Mandir UPI QR Code is active. Scan & donate directly to Manish Sharma UPI.',
-        })
-      )
-      .finally(() => setLoadingGateway(false));
+        });
+      })
+      .finally(() => {
+        if (active) setLoadingGateway(false);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const handleDonationSubmit = async (e: React.FormEvent) => {

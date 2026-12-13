@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { isValidSafeUrl } from '../utils/templeUtils';
+import { isFirestoreMediaUrl, useResolvedMediaUrl } from '../utils/mediaAssets';
 
 interface DeityArtworkProps {
   imageUrl: string;
@@ -55,12 +56,24 @@ export function DeityArtwork({
   loading = 'lazy',
 }: DeityArtworkProps) {
   const [imgError, setImgError] = useState(false);
+  const { resolvedUrl, resolving } = useResolvedMediaUrl(imageUrl);
 
   useEffect(() => {
     setImgError(false);
-  }, [imageUrl]);
+  }, [imageUrl, resolvedUrl]);
 
-  const isSvgPreset = imageUrl.startsWith('svg:') || !imageUrl || imgError || !isValidSafeUrl(imageUrl);
+  if (isFirestoreMediaUrl(imageUrl) && resolving && !resolvedUrl) {
+    return <div className={`${className} bg-[#2B070D] animate-pulse`} />;
+  }
+
+  const effectiveSrc = resolvedUrl || '';
+  const isSvgPreset =
+    !imageUrl ||
+    imageUrl.startsWith('svg:') ||
+    imgError ||
+    !isValidSafeUrl(imageUrl) ||
+    !effectiveSrc;
+
   const preset = SVG_EMBLEMS[imageUrl] || {
     symbol: 'ॐ',
     emblemLabel: hindiName,
@@ -71,7 +84,7 @@ export function DeityArtwork({
   if (!isSvgPreset) {
     return (
       <img
-        src={imageUrl}
+        src={effectiveSrc}
         alt={name}
         loading={loading}
         decoding="async"

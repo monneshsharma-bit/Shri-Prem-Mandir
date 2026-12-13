@@ -2,6 +2,7 @@ import { Link } from 'react-router-dom';
 import { Clock, MapPin, Phone } from 'lucide-react';
 import { useTemple } from '../context/TempleContext';
 import { AdminImageControl } from '../components/AdminImageControl';
+import { ResolvedImg } from '../utils/mediaAssets';
 import { DEFAULT_WEBSITE_SETTINGS, HERO_BANNER_IMAGE } from '../data/templeDefaults';
 import { DEFAULT_SETTINGS_HI, DEITY_HI_MAP, t } from '../data/translations';
 
@@ -51,8 +52,9 @@ export function AboutPage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
         <div className="lg:col-span-6 flex flex-col">
           <div className="flex-1 min-h-[320px] border border-[#C59B38]/40 bg-[#2B070D] p-2">
-            <img
+            <ResolvedImg
               src={aboutImageUrl}
+              fallbackSrc={HERO_BANNER_IMAGE}
               alt={displayTempleName}
               referrerPolicy="no-referrer"
               className="w-full h-full object-cover"

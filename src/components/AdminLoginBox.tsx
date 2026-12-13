@@ -80,14 +80,25 @@ export function AdminLoginBox({ compact = false, onSuccess }: AdminLoginBoxProps
   const isOtpFlowActive = isSecondarySelected && smsOtpEnabled && useOtpMode;
 
   useEffect(() => {
-    fetch('/api/auth/otp-status')
-      .then((r) => (r.ok ? r.json() : null))
+    let active = true;
+    import('../utils/mediaUpload')
+      .then(({ isExpressUploadAvailable }) => isExpressUploadAvailable())
+      .then((expressUp) => {
+        if (!expressUp || !active) return null;
+        return fetch('/api/auth/otp-status').then((r) => {
+          const ct = r.headers.get('content-type') || '';
+          return r.ok && ct.includes('application/json') ? r.json() : null;
+        });
+      })
       .then((data: { smsGatewayConfigured?: boolean } | null) => {
-        if (data?.smsGatewayConfigured) {
+        if (active && data?.smsGatewayConfigured) {
           setSmsOtpEnabled(true);
         }
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {

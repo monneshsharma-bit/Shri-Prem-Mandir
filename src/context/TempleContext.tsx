@@ -59,7 +59,13 @@ import {
 } from '../types';
 import { AppLanguage } from '../data/translations';
 import { clampString } from '../utils/templeUtils';
-import { setMediaAuthTokenProvider } from '../utils/mediaUpload';
+import { isExpressUploadAvailable, setMediaAuthTokenProvider } from '../utils/mediaUpload';
+
+const VALID_SLIDE_DURATIONS = new Set([3, 5, 6, 10, 15]);
+function normalizeSlideDuration(val: unknown): 3 | 5 | 6 | 10 | 15 {
+  const num = Number(val);
+  return VALID_SLIDE_DURATIONS.has(num) ? (num as 3 | 5 | 6 | 10 | 15) : 6;
+}
 
 export interface ReplaceWebsiteImageInput {
   slotId: string;
@@ -148,7 +154,7 @@ interface TempleContextValue {
     id?: string,
     payload?: Record<string, unknown>,
     skipRefresh?: boolean
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   getAdminRequestHeaders: () => Promise<Record<string, string>>;
   refreshPublicData: () => Promise<void>;
   seedInitialTempleContent: () => Promise<void>;
@@ -292,6 +298,12 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
 
   const refreshOtpSession = useCallback(async () => {
     try {
+      const expressUp = await isExpressUploadAvailable();
+      if (!expressUp) {
+        otpTokenRef.current = null;
+        setOtpAdmin(null);
+        return;
+      }
       const headers: Record<string, string> = {};
       if (otpTokenRef.current) {
         headers.Authorization = `Bearer ${otpTokenRef.current}`;
@@ -300,7 +312,8 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         credentials: 'include',
         headers,
       });
-      if (res.ok) {
+      const ctype = res.headers.get('content-type') || '';
+      if (res.ok && ctype.includes('application/json')) {
         const data = (await res.json()) as {
           authenticated?: boolean;
           token?: string;
@@ -377,18 +390,21 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logoutAll = useCallback(async () => {
+    const hadOtp = Boolean(otpTokenRef.current || otpAdmin);
     otpTokenRef.current = null;
     setOtpAdmin(null);
-    await fetch('/api/auth/logout', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'X-Requested-With': 'ShriPremMandir' },
-    }).catch(() => {});
+    if (hadOtp || (await isExpressUploadAvailable())) {
+      await fetch('/api/auth/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'ShriPremMandir' },
+      }).catch(() => {});
+    }
     if (auth.currentUser) {
       await signOutUser().catch(() => {});
     }
     setUser(null);
-  }, []);
+  }, [otpAdmin]);
 
   const getAdminRequestHeaders = useCallback(async (): Promise<Record<string, string>> => {
     const headers: Record<string, string> = {
@@ -416,17 +432,20 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         await updateAuthorizedProfile(updates);
       }
 
-      const headers = await getAdminRequestHeaders();
-      const res = await fetch('/api/admin/account', {
-        method: 'PATCH',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(updates),
-      });
+      const expressUp = await isExpressUploadAvailable();
+      if (expressUp) {
+        const headers = await getAdminRequestHeaders();
+        const res = await fetch('/api/admin/account', {
+          method: 'PATCH',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify(updates),
+        });
 
-      if (!res.ok) {
-        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Failed to save administrator profile.');
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Failed to save administrator profile.');
+        }
       }
 
       await refreshAdminStatus();
@@ -545,6 +564,8 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     try {
       const canQueryFirestoreAdmin = isFirebasePrimaryAdmin;
 
+      const expressUp = await isExpressUploadAvailable();
+
       const [
         settingsSnap,
         deitiesSnap,
@@ -572,7 +593,14 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         ).catch(() => null),
         getDocs(query(collection(db, 'notifications'), orderBy('programDate', 'desc'), limit(35))).catch(() => null),
         getDocs(query(collection(db, 'image_slots'), limit(150))).catch(() => null),
-        fetch('/api/temple-state').then((r) => (r.ok ? r.json() : null)).catch(() => null),
+        expressUp
+          ? fetch('/api/temple-state')
+              .then((r) => {
+                const ct = r.headers.get('content-type') || '';
+                return r.ok && ct.includes('application/json') ? r.json() : null;
+              })
+              .catch(() => null)
+          : Promise.resolve(null),
       ]);
 
       const overlay = (overlayRes || {}) as TempleStateOverlay;
@@ -718,10 +746,17 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
       id?: string,
       payload?: Record<string, unknown>,
       skipRefresh = false
-    ) => {
+    ): Promise<boolean> => {
       if (!isAdmin) {
         throw new Error('Authorized Mandir Admin sign-in required.');
       }
+
+      const expressUp = await isExpressUploadAvailable();
+      if (!expressUp) {
+        // Static hosting (Netlify): persistence happens directly in Firebase Firestore
+        return false;
+      }
+
       const headers = await getAdminRequestHeaders();
       const res = await fetch('/api/admin/temple-mutation', {
         method: 'POST',
@@ -738,6 +773,7 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
       if (!skipRefresh) {
         await refreshPublicData();
       }
+      return true;
     },
     [getAdminRequestHeaders, isAdmin, refreshPublicData]
   );
@@ -786,7 +822,7 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
 
     batch.set(doc(db, 'website_settings', 'main'), {
       ...DEFAULT_WEBSITE_SETTINGS,
-      gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
+      gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
       updatedAt: serverTimestamp(),
     });
 
@@ -882,15 +918,26 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
           ? [oldUrl, ...prevHistory.filter((u) => u !== oldUrl && u !== cleanNewUrl)].slice(0, 10)
           : prevHistory.slice(0, 10);
 
-      // 1. Always save permanently in backend state overlay (works identically for Admin 1 & Admin 2)
+      // 1. Sync to Express backend state overlay if Express server is running
+      let savedViaExpress = false;
       if (targetType === 'deity') {
-        await saveTempleMutation('upsertDeity', targetId, { imageUrl: clampString(cleanNewUrl, 500) }, true);
+        savedViaExpress = await saveTempleMutation(
+          'upsertDeity',
+          targetId,
+          { imageUrl: clampString(cleanNewUrl, 500) },
+          true
+        );
       } else if (targetType === 'setting') {
         const key = targetId === 'aartiBannerUrl' ? 'aartiBannerUrl' : 'heroImageUrl';
-        await saveTempleMutation('updateSettings', 'main', { [key]: clampString(cleanNewUrl, 500) }, true);
+        savedViaExpress = await saveTempleMutation(
+          'updateSettings',
+          'main',
+          { [key]: clampString(cleanNewUrl, 500) },
+          true
+        );
       } else if (targetType === 'festival') {
         const existingFest = festivals.find((x) => x.id === targetId);
-        await saveTempleMutation(
+        savedViaExpress = await saveTempleMutation(
           'upsertFestival',
           targetId,
           existingFest
@@ -899,14 +946,14 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
           true
         );
       } else if (targetType === 'gallery') {
-        await saveTempleMutation(
+        savedViaExpress = await saveTempleMutation(
           'upsertGalleryPhoto',
           targetId,
           { imageUrl: cleanNewUrl, thumbnailUrl: cleanThumbUrl, isUpdateOnly: true },
           true
         );
       } else if (targetType === 'video') {
-        await saveTempleMutation(
+        savedViaExpress = await saveTempleMutation(
           'upsertGalleryVideo',
           targetId,
           { thumbnailUrl: cleanNewUrl, isUpdateOnly: true },
@@ -914,7 +961,7 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         );
       }
 
-      await saveTempleMutation(
+      const slotSavedExpress = await saveTempleMutation(
         'setImageSlot',
         slotId,
         {
@@ -929,8 +976,9 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         },
         true
       );
+      savedViaExpress = savedViaExpress || slotSavedExpress;
 
-      // 2. Also sync to Firestore when logged in as Firebase Admin 1
+      // 2. Sync permanently to Firebase Firestore (primary database on static Netlify & cross-device sync)
       if (isFirebasePrimaryAdmin && auth.currentUser) {
         try {
           const slotRef = doc(db, 'image_slots', slotId);
@@ -979,7 +1027,7 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
               liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
               heroImageUrl: nextHero,
               aartiBannerUrl: nextAarti,
-              gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
+              gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
               updatedAt: serverTimestamp(),
             });
           } else if (targetType === 'festival') {
@@ -990,6 +1038,25 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
                 imageUrl: clampString(cleanNewUrl, 500),
                 updatedAt: serverTimestamp(),
               });
+            } else {
+              const festBase =
+                festivals.find((x) => x.id === targetId) ||
+                DEFAULT_FESTIVALS.find((x) => x.id === targetId);
+              if (festBase) {
+                await setDoc(festRef, {
+                  id: festBase.id,
+                  title: clampString(festBase.title, 140),
+                  hindiTitle: clampString(festBase.hindiTitle || '', 140),
+                  date: clampString(festBase.date, 40),
+                  time: clampString(festBase.time || '06:00 AM – 09:00 PM', 60),
+                  category: clampString(festBase.category || 'Temple Utsav', 60),
+                  description: clampString(festBase.description || '', 1000),
+                  imageUrl: clampString(cleanNewUrl, 500),
+                  isFeatured: Boolean(festBase.isFeatured),
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
             }
           } else if (targetType === 'gallery') {
             const photoRef = doc(db, 'gallery', targetId);
@@ -1000,6 +1067,27 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
                 thumbnailUrl: cleanThumbUrl,
                 updatedAt: serverTimestamp(),
               });
+            } else {
+              const photoBase =
+                galleryPhotos.find((x) => x.id === targetId) ||
+                DEFAULT_GALLERY_PHOTOS.find((x) => x.id === targetId);
+              if (photoBase) {
+                await setDoc(photoRef, {
+                  id: photoBase.id,
+                  title: clampString(photoBase.title || label, 120),
+                  album: clampString(photoBase.album || 'Temple Chronicles', 80),
+                  caption: clampString(photoBase.caption || '', 400),
+                  imageUrl: cleanNewUrl,
+                  thumbnailUrl: cleanThumbUrl,
+                  sortOrder: typeof photoBase.sortOrder === 'number' ? photoBase.sortOrder : 10,
+                  sourceDevice: clampString(photoBase.sourceDevice || 'Web Browser', 40),
+                  status: photoBase.status || 'approved',
+                  isSliderFeatured: Boolean(photoBase.isSliderFeatured),
+                  uploadedBy: uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
             }
           } else if (targetType === 'video') {
             const vidRef = doc(db, 'videos', targetId);
@@ -1009,6 +1097,27 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
                 thumbnailUrl: cleanNewUrl,
                 updatedAt: serverTimestamp(),
               });
+            } else {
+              const vidBase =
+                galleryVideos.find((x) => x.id === targetId) ||
+                DEFAULT_GALLERY_VIDEOS.find((x) => x.id === targetId);
+              if (vidBase) {
+                await setDoc(vidRef, {
+                  id: vidBase.id,
+                  title: clampString(vidBase.title || label, 120),
+                  album: clampString(vidBase.album || 'Daily Aarti', 80),
+                  description: clampString(vidBase.description || '', 500),
+                  videoUrl: clampString(vidBase.videoUrl || '', 600),
+                  youtubeUrl: clampString(vidBase.youtubeUrl || '', 600),
+                  thumbnailUrl: clampString(cleanNewUrl, 600),
+                  sortOrder: typeof vidBase.sortOrder === 'number' ? vidBase.sortOrder : 10,
+                  loopPlayback: Boolean(vidBase.loopPlayback),
+                  status: vidBase.status || 'approved',
+                  uploadedBy: uid,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              }
             }
           }
 
@@ -1023,9 +1132,17 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
             updatedBy: uid,
             updatedAt: serverTimestamp(),
           });
-        } catch {
-          // Backend persistent state already succeeded; never fail Admin 1 update on transient Firestore error
+        } catch (fsErr) {
+          if (!savedViaExpress) {
+            throw fsErr instanceof Error
+              ? fsErr
+              : new Error('Unable to save image update to temple database.');
+          }
         }
+      } else if (!savedViaExpress) {
+        throw new Error(
+          'Please sign in with an authorized Mandir Admin Gmail account (verified email) to save photo changes.'
+        );
       }
 
       await refreshPublicData();
@@ -1034,6 +1151,8 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
       activeAdminProfile,
       deities,
       festivals,
+      galleryPhotos,
+      galleryVideos,
       imageSlots,
       isAdmin,
       isFirebasePrimaryAdmin,
@@ -1075,9 +1194,17 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
       if (!isAdmin) {
         throw new Error('Administrator sign-in required.');
       }
-      await saveTempleMutation('deleteImageSlot', slotId, {}, true);
+      const savedViaExpress = await saveTempleMutation('deleteImageSlot', slotId, {}, true);
       if (isFirebasePrimaryAdmin && auth.currentUser) {
-        await deleteDoc(doc(db, 'image_slots', slotId)).catch(() => {});
+        try {
+          await deleteDoc(doc(db, 'image_slots', slotId));
+        } catch (fsErr) {
+          if (!savedViaExpress) {
+            throw fsErr instanceof Error ? fsErr : new Error('Unable to remove custom image slot.');
+          }
+        }
+      } else if (!savedViaExpress) {
+        throw new Error('Please sign in with an authorized Mandir Admin Gmail account.');
       }
       await refreshPublicData();
     },

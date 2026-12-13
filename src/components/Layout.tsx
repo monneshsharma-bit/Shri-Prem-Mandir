@@ -18,6 +18,7 @@ import {
 import { useTemple } from '../context/TempleContext';
 import { LedFootfallCounter } from './LedFootfallCounter';
 import { UpiDonationModal } from './UpiDonationModal';
+import { ResolvedImg } from '../utils/mediaAssets';
 import { DEFAULT_SETTINGS_HI, NAV_LABELS, t } from '../data/translations';
 import { DEFAULT_WEBSITE_SETTINGS } from '../data/templeDefaults';
 
@@ -300,7 +301,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 >
                   <span className="w-7 h-7 rounded-full bg-[#E66C14] text-white text-xs font-bold flex items-center justify-center overflow-hidden border border-[#F6DF9B]/50 shrink-0">
                     {activeAdminProfile.photoURL ? (
-                      <img
+                      <ResolvedImg
                         src={activeAdminProfile.photoURL}
                         alt={profileName}
                         referrerPolicy="no-referrer"

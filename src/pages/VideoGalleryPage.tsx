@@ -17,6 +17,7 @@ import {
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
+import { ResolvedImg, ResolvedVideo } from '../utils/mediaAssets';
 import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
 import { t } from '../data/translations';
 
@@ -30,7 +31,11 @@ export function VideoGalleryPage() {
     saveTempleMutation,
     refreshPublicData,
   } = useTemple();
-  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+  const isFirebaseAdmin = Boolean(
+    auth.currentUser &&
+      isAuthorizedAdminEmail(auth.currentUser.email) &&
+      auth.currentUser.emailVerified
+  );
   const approvedVideos = useMemo(
     () => galleryVideos.filter((v) => v.status === 'approved'),
     [galleryVideos]
@@ -80,34 +85,54 @@ export function VideoGalleryPage() {
         });
 
         const recordId = generateRecordId('VID');
-        const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
+        const baseTitle = file.name
+          .replace(/\.[^/.]+$/, '')
+          .replace(/[_-]+/g, ' ')
+          .trim()
+          .slice(0, 80);
         const videoDoc: GalleryVideo = {
           id: recordId,
-          title: clampString(baseTitle || 'Temple Video', 120),
-          album: selectedAlbum !== 'All Albums' ? selectedAlbum : 'Daily Aarti',
+          title: clampString(baseTitle.length >= 2 ? baseTitle : 'Temple Video', 120),
+          album: clampString(
+            selectedAlbum !== 'All Albums' ? selectedAlbum : 'Daily Aarti',
+            80
+          ),
           description: '',
-          videoUrl: uploaded.url,
+          videoUrl: clampString(uploaded.url, 600),
           youtubeUrl: '',
-          thumbnailUrl: uploaded.thumbUrl || websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE,
+          thumbnailUrl: clampString(
+            uploaded.thumbUrl || websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE,
+            600
+          ),
           fileSize: uploaded.size,
-          mimeType: uploaded.mimeType,
+          mimeType: clampString(uploaded.mimeType || 'video/mp4', 80),
           loopPlayback: true,
           status: 'approved',
           uploadedBy: uid,
         };
 
-        await saveTempleMutation(
+        const savedViaExpress = await saveTempleMutation(
           'upsertGalleryVideo',
           recordId,
           videoDoc as unknown as Record<string, unknown>,
           true
         );
         if (isFirebaseAdmin) {
-          await setDoc(doc(db, 'videos', recordId), {
-            ...videoDoc,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch(() => {});
+          try {
+            await setDoc(doc(db, 'videos', recordId), {
+              ...videoDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          } catch (fsErr) {
+            if (!savedViaExpress) {
+              throw fsErr instanceof Error
+                ? fsErr
+                : new Error('Unable to save video record.');
+            }
+          }
+        } else if (!savedViaExpress) {
+          throw new Error('Authorized Mandir Admin sign-in required.');
         }
         success += 1;
       }
@@ -256,7 +281,7 @@ export function VideoGalleryPage() {
                       allowFullScreen
                     />
                   ) : hasUploadedFile ? (
-                    <video
+                    <ResolvedVideo
                       src={vid.videoUrl}
                       poster={vid.thumbnailUrl || EVENING_AARTI_IMAGE}
                       controls
@@ -266,8 +291,9 @@ export function VideoGalleryPage() {
                     />
                   ) : (
                     <div className="relative w-full h-full">
-                      <img
+                      <ResolvedImg
                         src={vid.thumbnailUrl || EVENING_AARTI_IMAGE}
+                        fallbackSrc={EVENING_AARTI_IMAGE}
                         alt={vid.title}
                         referrerPolicy="no-referrer"
                         className="w-full h-full object-cover opacity-70"

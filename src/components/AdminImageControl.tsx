@@ -257,7 +257,11 @@ export function AdminImageControl({
       }
 
       const uid = activeAdminProfile.uid;
-      const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+      const isFirebaseAdmin = Boolean(
+        auth.currentUser &&
+          isAuthorizedAdminEmail(auth.currentUser.email) &&
+          auth.currentUser.emailVerified
+      );
       const device = detectDeviceSource();
       let firstUploadedUrl = '';
       let firstThumbUrl = '';
@@ -289,34 +293,49 @@ export function AdminImageControl({
             const baseTitle = item.file.name
               .replace(/\.[^/.]+$/, '')
               .replace(/[_-]+/g, ' ')
+              .trim()
               .slice(0, 80);
+            const safeTitle = clampString(
+              baseTitle.length >= 2 ? baseTitle : label || 'Temple Photograph',
+              120
+            );
             const photoDoc: GalleryPhoto = {
               id: recordId,
-              title: clampString(baseTitle || label, 120),
+              title: safeTitle,
               album: 'Temple Chronicles',
-              caption: label,
-              imageUrl: uploaded.url,
-              thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-              fileHash: uploaded.fileHash || item.fileHash,
+              caption: clampString(label || '', 400),
+              imageUrl: clampString(uploaded.url, 600),
+              thumbnailUrl: clampString(uploaded.thumbUrl || uploaded.url, 600),
+              fileHash: clampString(uploaded.fileHash || item.fileHash, 80),
               fileSize: uploaded.size,
-              mimeType: uploaded.mimeType,
-              sourceDevice: device,
+              mimeType: clampString(uploaded.mimeType || 'image/webp', 80),
+              sourceDevice: clampString(device, 40),
               status: 'approved',
               isSliderFeatured: targetId === 'heroImageUrl' || slotId.startsWith('gallery-'),
               uploadedBy: uid,
             };
-            await saveTempleMutation(
+            const savedViaExpress = await saveTempleMutation(
               'upsertGalleryPhoto',
               recordId,
               photoDoc as unknown as Record<string, unknown>,
               true
             );
             if (isFirebaseAdmin) {
-              await setDoc(doc(db, 'gallery', recordId), {
-                ...photoDoc,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              }).catch(() => {});
+              try {
+                await setDoc(doc(db, 'gallery', recordId), {
+                  ...photoDoc,
+                  createdAt: serverTimestamp(),
+                  updatedAt: serverTimestamp(),
+                });
+              } catch (fsErr) {
+                if (!savedViaExpress) {
+                  throw fsErr instanceof Error
+                    ? fsErr
+                    : new Error('Unable to save extra gallery photo.');
+                }
+              }
+            } else if (!savedViaExpress) {
+              throw new Error('Authorized Mandir Admin sign-in required.');
             }
             extraGalleryCount += 1;
           }

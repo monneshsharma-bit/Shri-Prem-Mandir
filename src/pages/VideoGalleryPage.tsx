@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { FolderOpen, Repeat, Upload, Video } from 'lucide-react';
-import { auth, db } from '../firebase';
+import { auth, db, isAuthorizedAdminEmail } from '../firebase';
 import { useTemple } from '../context/TempleContext';
 import { AdminImageControl } from '../components/AdminImageControl';
 import { GalleryVideo } from '../types';
@@ -21,7 +21,16 @@ import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
 import { t } from '../data/translations';
 
 export function VideoGalleryPage() {
-  const { language, galleryVideos, isAdmin, websiteSettings, refreshPublicData } = useTemple();
+  const {
+    language,
+    galleryVideos,
+    isAdmin,
+    activeAdminProfile,
+    websiteSettings,
+    saveTempleMutation,
+    refreshPublicData,
+  } = useTemple();
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
   const approvedVideos = useMemo(
     () => galleryVideos.filter((v) => v.status === 'approved'),
     [galleryVideos]
@@ -47,14 +56,14 @@ export function VideoGalleryPage() {
   }, [approvedVideos, selectedAlbum]);
 
   const handleBrowseVideos = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !auth.currentUser) return;
+    if (!files || files.length === 0 || !isAdmin || !activeAdminProfile) return;
     setUploadError('');
     setUploadStatus('');
     setUploadingVideo(true);
     setUploadProgress(5);
 
     try {
-      const uid = auth.currentUser.uid;
+      const uid = activeAdminProfile.uid;
       let success = 0;
 
       for (let i = 0; i < files.length; i++) {
@@ -87,11 +96,19 @@ export function VideoGalleryPage() {
           uploadedBy: uid,
         };
 
-        await setDoc(doc(db, 'videos', recordId), {
-          ...videoDoc,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        await saveTempleMutation(
+          'upsertGalleryVideo',
+          recordId,
+          videoDoc as unknown as Record<string, unknown>,
+          true
+        );
+        if (isFirebaseAdmin) {
+          await setDoc(doc(db, 'videos', recordId), {
+            ...videoDoc,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
         success += 1;
       }
 
@@ -258,11 +275,17 @@ export function VideoGalleryPage() {
                       <div className="absolute inset-0 bg-[#1A0408]/55 flex flex-col items-center justify-center p-6 text-center text-[#FBF7EE]">
                         <Video className="w-8 h-8 text-[#F6DF9B] mb-2" />
                         <p className="text-xs text-[#E8D5A7] max-w-sm">
-                          {t(
-                            language,
-                            'Ready for MP4 / MOV upload or YouTube video link from the Admin Dashboard.',
-                            'एडमिन डैशबोर्ड से MP4 / MOV वीडियो ब्राउज़ करके अपलोड करें अथवा यूट्यूब लिंक जोड़ें।'
-                          )}
+                          {isAdmin
+                            ? t(
+                                language,
+                                'Ready for MP4 / MOV upload or YouTube video link from the Admin Dashboard.',
+                                'एडमिन डैशबोर्ड से MP4 / MOV वीडियो ब्राउज़ करके अपलोड करें अथवा यूट्यूब लिंक जोड़ें।'
+                              )
+                            : t(
+                                language,
+                                'Sacred video recording will be available for darshan playback soon.',
+                                'पावन वीडियो दर्शन शीघ्र ही यहाँ उपलब्ध होगा।'
+                              )}
                         </p>
                       </div>
                     </div>

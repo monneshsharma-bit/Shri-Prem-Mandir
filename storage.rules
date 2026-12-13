@@ -5,7 +5,11 @@ service firebase.storage {
     function isAdmin() {
       return request.auth != null &&
         request.auth.token.email_verified == true &&
-        request.auth.token.email == 'mail2monesh@gmail.com';
+        ('email' in request.auth.token) &&
+        request.auth.token.email.lower() in [
+          'mail2monesh@gmail.com',
+          'maneshsharma934@gmail.com'
+        ];
     }
 
     match /temple_media/{allPaths=**} {

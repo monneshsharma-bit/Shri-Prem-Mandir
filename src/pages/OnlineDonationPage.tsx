@@ -151,8 +151,8 @@ export function OnlineDonationPage() {
           orderBody.message ||
             t(
               language,
-              'Live payment activation is disabled until merchant credentials are configured and tested.',
-              'मर्चेंट क्रेडेंशियल कॉन्फ़िगर और सत्यापित होने तक लाइव पेमेंट अक्षम है।'
+              'Your Seva reference is ready. Scan the Mandir UPI QR Code above to offer directly at zero extra fee.',
+              'आपका सेवा संदर्भ तैयार है। बिना किसी अतिरिक्त शुल्क के सीधे मंदिर UPI QR कोड से सहयोग अर्पित करें।'
             )
         );
       }
@@ -222,16 +222,16 @@ export function OnlineDonationPage() {
                   <h2 className="font-display text-xl font-bold text-[#2A0A10]">
                     {t(
                       language,
-                      'Donation Seva Reference Recorded (Payment Pending)',
-                      'दान सेवा संदर्भ संख्या दर्ज हो गई (भुगतान लंबित)'
+                      'Donation Seva Reference Recorded (Scan UPI QR to Pay)',
+                      'दान सेवा संदर्भ संख्या दर्ज हो गई (UPI QR से भुगतान करें)'
                     )}
                   </h2>
                   <p className="text-sm text-[#4B2A23] mt-1">
                     {gatewayNotice ||
                       t(
                         language,
-                        'Your donation intent has been recorded cleanly. No payment was simulated or charged.',
-                        'आपकी सेवा प्रविष्टि सुरक्षित रूप से दर्ज कर ली गई है। कोई नकली भुगतान नहीं किया गया।'
+                        'Your Seva pledge has been recorded. Offer directly via Manish Sharma UPI QR Code with zero gateway charges.',
+                        'आपकी सेवा प्रविष्टि सुरक्षित रूप से दर्ज कर ली गई है। बिना किसी शुल्क के सीधे मनीष शर्मा UPI QR कोड से दान करें।'
                       )}
                   </p>
                 </div>
@@ -245,7 +245,7 @@ export function OnlineDonationPage() {
                   </span>
                 </div>
                 <div className="p-4 flex justify-between">
-                  <span className="text-[#6E493E]">{t(language, 'Gateway Payment Status', 'भुगतान स्थिति')}</span>
+                  <span className="text-[#6E493E]">{t(language, 'Seva Status', 'सेवा स्थिति')}</span>
                   <span className="font-mono-nums font-semibold text-[#B45309]">
                     {savedPledge.paymentStatus}
                   </span>
@@ -439,13 +439,13 @@ export function OnlineDonationPage() {
           <div className="bg-[#3B0A12] text-[#FBF7EE] border border-[#C59B38]/40 p-6 space-y-4">
             <div className="flex items-center gap-2 text-xs uppercase tracking-widest text-[#F6DF9B]">
               <ShieldCheck className="w-4 h-4 text-[#C59B38]" />
-              <span>{t(language, 'Authorized Gateway Security', 'सुरक्षित पेमेंट प्रणाली')}</span>
+              <span>{t(language, '100% Free Direct Mandir UPI', '100% निःशुल्क सीधा मंदिर UPI')}</span>
             </div>
             <p className="text-sm text-[#E8D5A7]/90 leading-relaxed">
               {t(
                 language,
-                'Every online payment passes through server-side order creation and HMAC-SHA256 signature verification before marking a transaction verified.',
-                'प्रत्येक ऑनलाइन भुगतान सर्वर-साइड ऑर्डर निर्माण एवं HMAC-SHA256 सिग्नेचर सत्यापन के बाद ही मान्य होता है।'
+                'Every offering goes 100% directly to the official Mandir UPI QR Code (Manish Sharma) with zero middleman or payment gateway charges.',
+                'आपकी संपूर्ण भेंट बिना किसी मध्यस्थ या पेमेंट गेटवे शुल्क के सीधे मंदिर के आधिकारिक UPI QR कोड (मनीष शर्मा) में जाती है।'
               )}
             </p>
             <div className="pt-3 border-t border-[#C59B38]/25 space-y-2 text-xs text-[#E8D5A7]">
@@ -469,6 +469,15 @@ export function OnlineDonationPage() {
               <p className="font-display text-xl font-bold text-[#2A0A10]">{displayContactPerson}</p>
               <p className="font-mono-nums text-base font-bold text-[#4A0E17] mt-0.5">
                 {websiteSettings.mobile}
+              </p>
+              <p className="text-xs text-[#4B2A23] mt-0.5">
+                {t(language, 'Email', 'ईमेल')}:{' '}
+                <a
+                  href="mailto:maneshsharma934@gmail.com"
+                  className="font-semibold text-[#4A0E17] hover:underline break-all"
+                >
+                  maneshsharma934@gmail.com
+                </a>
               </p>
             </div>
             <button

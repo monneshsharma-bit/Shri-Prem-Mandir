@@ -136,6 +136,16 @@ export function AboutPage() {
             {t(language, 'Temple Contact Person', 'मंदिर संपर्क अधिकारी')}
           </p>
           <h3 className="font-display text-2xl font-bold mt-1">{displayContactPerson}</h3>
+          <p className="text-sm text-[#F6DF9B] font-mono-nums mt-1">{websiteSettings.mobile}</p>
+          <p className="text-xs text-[#E8D5A7] mt-0.5">
+            {t(language, 'Email', 'ईमेल')}:{' '}
+            <a
+              href="mailto:maneshsharma934@gmail.com"
+              className="text-[#F6DF9B] hover:underline break-all"
+            >
+              maneshsharma934@gmail.com
+            </a>
+          </p>
           <p className="text-sm text-[#E8D5A7] mt-1">{displayLocation}</p>
         </div>
         <div className="flex flex-wrap gap-3">

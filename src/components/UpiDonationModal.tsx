@@ -100,6 +100,15 @@ export function UpiDonationModal() {
               <p className="font-mono-nums text-base font-bold text-[#4A0E17] mt-0.5">
                 {phoneDisplay}
               </p>
+              <p className="text-xs text-[#4B2A23] mt-0.5">
+                {t(language, 'Email', 'ईमेल')}:{' '}
+                <a
+                  href="mailto:maneshsharma934@gmail.com"
+                  className="font-semibold text-[#4A0E17] hover:underline break-all"
+                >
+                  maneshsharma934@gmail.com
+                </a>
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button

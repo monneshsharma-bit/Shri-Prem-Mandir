@@ -24,12 +24,12 @@ import {
 import {
   auth,
   db,
-  handleFirestoreError,
-  OperationType,
+  isAuthorizedAdminEmail,
 } from '../firebase';
 import { useTemple } from '../context/TempleContext';
-import { AdminAccessRequestBox } from '../components/AdminAccessRequestBox';
+import { AdminLoginBox } from '../components/AdminLoginBox';
 import { AdminImageControl } from '../components/AdminImageControl';
+import { DeityArtwork } from '../components/DeityArtwork';
 import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
 import { GalleryPhoto, GalleryVideo, SlideDurationSeconds } from '../types';
 import {
@@ -40,6 +40,8 @@ import {
   toYoutubeEmbedUrl,
 } from '../utils/templeUtils';
 import {
+  computeFileFingerprint,
+  formatFileSize,
   generateImageThumbnail,
   generateVideoThumbnail,
   uploadMediaWithProgress,
@@ -82,8 +84,12 @@ export function PhotoGalleryPage() {
     galleryVideos,
     websiteSettings,
     isAdmin,
+    activeAdminProfile,
+    saveTempleMutation,
     refreshPublicData,
   } = useTemple();
+
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
 
   const slideDurationSec: SlideDurationSeconds = websiteSettings.gallerySlideDuration || 6;
 
@@ -170,114 +176,256 @@ export function PhotoGalleryPage() {
   const [uploadPanelOpen, setUploadPanelOpen] = useState(true);
   const [uploadAlbum, setUploadAlbum] = useState('Temple Chronicles');
   const [uploadDragActive, setUploadDragActive] = useState(false);
+  const [stagedMedia, setStagedMedia] = useState<
+    Array<{
+      id: string;
+      file: File;
+      kind: 'image' | 'video';
+      previewUrl: string;
+      fileHash: string;
+      progress: number;
+      status: 'pending' | 'uploading' | 'done' | 'error';
+      error?: string;
+    }>
+  >([]);
+  const stagedMediaRef = useRef(stagedMedia);
+  stagedMediaRef.current = stagedMedia;
   const [galleryUploading, setGalleryUploading] = useState(false);
-  const [galleryUploadPct, setGalleryUploadPct] = useState(0);
   const [galleryUploadMsg, setGalleryUploadMsg] = useState('');
   const [galleryUploadErr, setGalleryUploadErr] = useState('');
 
-  const handleGalleryDirectUpload = async (filesList: FileList | null) => {
+  useEffect(() => {
+    return () => {
+      stagedMediaRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    };
+  }, []);
+
+  const existingPhotoHashes = useMemo(() => {
+    const set = new Set<string>();
+    galleryPhotos.forEach((p) => {
+      if (p.fileHash) set.add(p.fileHash);
+    });
+    return set;
+  }, [galleryPhotos]);
+
+  const stageGalleryFiles = async (
+    filesList: FileList | null,
+    expectedKind?: 'image' | 'video'
+  ) => {
     if (!filesList || filesList.length === 0) return;
-    if (!isAdmin || !auth.currentUser) {
+    setGalleryUploadErr('');
+    setGalleryUploadMsg('');
+
+    const currentHashes = new Set(stagedMediaRef.current.map((s) => s.fileHash));
+    const currentNames = new Set(
+      stagedMediaRef.current.map((s) => `${s.file.name.toLowerCase()}:${s.file.size}`)
+    );
+
+    const next: typeof stagedMedia = [];
+    const warnings: string[] = [];
+
+    for (const file of Array.from(filesList).slice(0, 50)) {
+      const check = validateMediaFile(file, expectedKind);
+      if (!check.valid || !check.kind) {
+        warnings.push(check.error || file.name);
+        continue;
+      }
+
+      const nameKey = `${file.name.toLowerCase()}:${file.size}`;
+      const hash = await computeFileFingerprint(file);
+
+      if (currentHashes.has(hash) || currentNames.has(nameKey)) {
+        warnings.push(
+          t(language, `Skipped duplicate in queue: ${file.name}`, `डुप्लीकेट फ़ाइल छोड़ी गई: ${file.name}`)
+        );
+        continue;
+      }
+
+      if (check.kind === 'image' && existingPhotoHashes.has(hash)) {
+        warnings.push(
+          t(
+            language,
+            `Photo already exists in Temple Gallery: ${file.name}`,
+            `यह फ़ोटो पहले से मंदिर गैलरी में मौजूद है: ${file.name}`
+          )
+        );
+        continue;
+      }
+
+      currentHashes.add(hash);
+      currentNames.add(nameKey);
+      next.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        kind: check.kind,
+        previewUrl: URL.createObjectURL(file),
+        fileHash: hash,
+        progress: 0,
+        status: 'pending',
+      });
+    }
+
+    if (warnings.length > 0) {
+      setGalleryUploadErr(warnings.slice(0, 3).join(' '));
+    }
+
+    if (next.length > 0) {
+      setStagedMedia((prev) => [...prev, ...next]);
+    }
+
+    if (galleryUploadRef.current) galleryUploadRef.current.value = '';
+    if (photoOnlyInputRef.current) photoOnlyInputRef.current.value = '';
+    if (videoOnlyInputRef.current) videoOnlyInputRef.current.value = '';
+  };
+
+  const removeStagedMediaItem = (id: string) => {
+    if (galleryUploading) return;
+    setStagedMedia((prev) => {
+      const target = prev.find((s) => s.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((s) => s.id !== id);
+    });
+  };
+
+  const clearStagedMedia = () => {
+    if (galleryUploading) return;
+    stagedMediaRef.current.forEach((s) => URL.revokeObjectURL(s.previewUrl));
+    setStagedMedia([]);
+  };
+
+  const handleGalleryDirectUpload = async () => {
+    if (!isAdmin || !activeAdminProfile) {
       setGalleryUploadErr(
         t(
           language,
-          'Please sign in with an authorized Admin or approved Gmail account first to upload photos or videos.',
-          'फ़ोटो व वीडियो अपलोड करने के लिए पहले अधिकृत एडमिन या अनुमोदित जीमेल खाते से साइन इन करें।'
+          'Please sign in with an authorized Mandir Admin account first.',
+          'फ़ोटो व वीडियो अपलोड करने के लिए पहले अधिकृत मंदिर एडमिन खाते से साइन इन करें।'
         )
       );
       return;
     }
+
+    const targets = stagedMedia.filter((s) => s.status === 'pending' || s.status === 'error');
+    if (targets.length === 0) return;
+
     setGalleryUploadErr('');
     setGalleryUploadMsg('');
     setGalleryUploading(true);
-    setGalleryUploadPct(5);
 
-    const uid = auth.currentUser.uid;
+    const uid = activeAdminProfile.uid;
     const device = detectDeviceSource();
-    const files = Array.from(filesList).slice(0, 50);
     let maxOrder = masterPlaylist.reduce((m, item) => Math.max(m, item.sortOrder), 0);
     let success = 0;
 
     try {
-      for (let i = 0; i < files.length; i++) {
-        const file = files[i];
-        const check = validateMediaFile(file);
-        if (!check.valid || !check.kind) continue;
-
-        const thumbFile =
-          check.kind === 'image'
-            ? await generateImageThumbnail(file, 480)
-            : await generateVideoThumbnail(file, 480);
-
-        const uploaded = await uploadMediaWithProgress(file, thumbFile, (pct) =>
-          setGalleryUploadPct(Math.round(((i + pct / 100) / files.length) * 100))
+      for (const item of targets) {
+        setStagedMedia((prev) =>
+          prev.map((s) => (s.id === item.id ? { ...s, status: 'uploading', progress: 8 } : s))
         );
+        try {
+          const thumbFile =
+            item.kind === 'image'
+              ? await generateImageThumbnail(item.file, 480)
+              : await generateVideoThumbnail(item.file, 480);
 
-        maxOrder += 10;
-        const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
-        const id = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
+          const uploaded = await uploadMediaWithProgress(item.file, thumbFile, (pct) => {
+            setStagedMedia((prev) =>
+              prev.map((s) => (s.id === item.id ? { ...s, progress: pct } : s))
+            );
+          });
 
-        if (uploaded.kind === 'image') {
-          const docData: GalleryPhoto = {
-            id,
-            title: clampString(baseTitle || 'Temple Photograph', 120),
-            album: clampString(uploadAlbum || 'Temple Chronicles', 80),
-            caption: '',
-            imageUrl: uploaded.url,
-            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-            sortOrder: maxOrder,
-            fileSize: uploaded.size,
-            mimeType: uploaded.mimeType,
-            sourceDevice: device,
-            status: 'approved',
-            isSliderFeatured: false,
-            uploadedBy: uid,
-          };
-          await setDoc(doc(db, 'gallery', id), {
-            ...docData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } else {
-          const docData: GalleryVideo = {
-            id,
-            title: clampString(baseTitle || 'Temple Video', 120),
-            album: clampString(uploadAlbum || 'Temple Chronicles', 80),
-            description: '',
-            videoUrl: uploaded.url,
-            youtubeUrl: '',
-            thumbnailUrl: uploaded.thumbUrl || EVENING_AARTI_IMAGE,
-            sortOrder: maxOrder,
-            fileSize: uploaded.size,
-            mimeType: uploaded.mimeType,
-            loopPlayback: true,
-            status: 'approved',
-            uploadedBy: uid,
-          };
-          await setDoc(doc(db, 'videos', id), {
-            ...docData,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          maxOrder += 10;
+          const baseTitle = item.file.name
+            .replace(/\.[^/.]+$/, '')
+            .replace(/[_-]+/g, ' ')
+            .slice(0, 80);
+          const id = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
+
+          if (uploaded.kind === 'image') {
+            const docData: GalleryPhoto = {
+              id,
+              title: clampString(baseTitle || 'Temple Photograph', 120),
+              album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+              caption: '',
+              imageUrl: uploaded.url,
+              thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+              fileHash: uploaded.fileHash || item.fileHash,
+              sortOrder: maxOrder,
+              fileSize: uploaded.size,
+              mimeType: uploaded.mimeType,
+              sourceDevice: device,
+              status: 'approved',
+              isSliderFeatured: false,
+              uploadedBy: uid,
+            };
+            await saveTempleMutation(
+              'upsertGalleryPhoto',
+              id,
+              docData as unknown as Record<string, unknown>,
+              true
+            );
+            if (isFirebaseAdmin) {
+              await setDoc(doc(db, 'gallery', id), {
+                ...docData,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          } else {
+            const docData: GalleryVideo = {
+              id,
+              title: clampString(baseTitle || 'Temple Video', 120),
+              album: clampString(uploadAlbum || 'Temple Chronicles', 80),
+              description: '',
+              videoUrl: uploaded.url,
+              youtubeUrl: '',
+              thumbnailUrl: uploaded.thumbUrl || EVENING_AARTI_IMAGE,
+              sortOrder: maxOrder,
+              fileSize: uploaded.size,
+              mimeType: uploaded.mimeType,
+              loopPlayback: true,
+              status: 'approved',
+              uploadedBy: uid,
+            };
+            await saveTempleMutation(
+              'upsertGalleryVideo',
+              id,
+              docData as unknown as Record<string, unknown>,
+              true
+            );
+            if (isFirebaseAdmin) {
+              await setDoc(doc(db, 'videos', id), {
+                ...docData,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
+
+          setStagedMedia((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'done', progress: 100 } : s))
+          );
+          success += 1;
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : 'Upload failed.';
+          setStagedMedia((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'error', error: msg } : s))
+          );
+          throw itemErr;
         }
-        success += 1;
       }
 
       if (success > 0) {
         await refreshPublicData();
+        setStagedMedia((prev) => {
+          prev.forEach((s) => URL.revokeObjectURL(s.previewUrl));
+          return [];
+        });
         setGalleryUploadMsg(
           t(
             language,
-            `Uploaded ${success} file(s) directly to the Temple Gallery.`,
-            `${success} फ़ाइलें सीधे मंदिर गैलरी में अपलोड हो गईं।`
-          )
-        );
-      } else {
-        setGalleryUploadErr(
-          t(
-            language,
-            'No supported image or video files selected (JPG, PNG, WEBP, GIF, MP4, WEBM).',
-            'कोई मान्य फ़ोटो या वीडियो फ़ाइल नहीं चुनी गई।'
+            `Uploaded and saved ${success} file(s) permanently to Temple Gallery.`,
+            `${success} फ़ाइलें सफलतापूर्वक मंदिर गैलरी में सहेजी गईं।`
           )
         );
       }
@@ -285,10 +433,6 @@ export function PhotoGalleryPage() {
       setGalleryUploadErr(err instanceof Error ? err.message : 'Upload failed.');
     } finally {
       setGalleryUploading(false);
-      setGalleryUploadPct(0);
-      if (galleryUploadRef.current) galleryUploadRef.current.value = '';
-      if (photoOnlyInputRef.current) photoOnlyInputRef.current.value = '';
-      if (videoOnlyInputRef.current) videoOnlyInputRef.current.value = '';
     }
   };
 
@@ -462,28 +606,31 @@ export function PhotoGalleryPage() {
     if (!isAdmin) return;
     setSavingDuration(true);
     try {
-      await setDoc(doc(db, 'website_settings', 'main'), {
-        templeName: clampString(websiteSettings.templeName, 120),
-        hindiName: clampString(websiteSettings.hindiName, 120),
-        tagline: clampString(websiteSettings.tagline, 200),
-        location: clampString(websiteSettings.location, 200),
-        welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-        welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-        aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-        darshanHours: clampString(websiteSettings.darshanHours, 200),
-        contactPerson: clampString(websiteSettings.contactPerson, 100),
-        mobile: clampString(websiteSettings.mobile, 30),
-        whatsapp: clampString(websiteSettings.whatsapp, 30),
-        liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-        liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-        heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
-        aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
-        gallerySlideDuration: seconds,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('updateSettings', 'main', { gallerySlideDuration: seconds }, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'website_settings', 'main'), {
+          templeName: clampString(websiteSettings.templeName, 120),
+          hindiName: clampString(websiteSettings.hindiName, 120),
+          tagline: clampString(websiteSettings.tagline, 200),
+          location: clampString(websiteSettings.location, 200),
+          welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
+          welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
+          aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
+          darshanHours: clampString(websiteSettings.darshanHours, 200),
+          contactPerson: clampString(websiteSettings.contactPerson, 100),
+          mobile: clampString(websiteSettings.mobile, 30),
+          whatsapp: clampString(websiteSettings.whatsapp, 30),
+          liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
+          liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
+          heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
+          aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
+          gallerySlideDuration: seconds,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'website_settings/main');
+      setGalleryUploadErr(err instanceof Error ? err.message : 'Unable to save delay timing.');
     } finally {
       setSavingDuration(false);
     }
@@ -582,29 +729,31 @@ export function PhotoGalleryPage() {
             <span>{t(language, 'Open Full-Screen Gallery', 'फ़ुल-स्क्रीन गैलरी खोलें')}</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setUploadPanelOpen((o) => !o)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
-          >
-            <Upload className="w-4 h-4" />
-            <span>{t(language, 'Photo & Video Upload Block', 'फ़ोटो व वीडियो अपलोड ब्लॉक')}</span>
-          </button>
-
           {isAdmin && (
-            <Link
-              to="/admin?tab=media"
-              className="inline-flex items-center gap-2 px-4 py-2.5 border border-[#4A0E17] bg-[#F3EAD8] hover:bg-[#e5d8bc] text-[#4A0E17] text-xs font-semibold transition-colors"
-            >
-              <Settings className="w-4 h-4" />
-              <span>{t(language, 'Batch Upload (Up to 500) & Reorder', 'बैच अपलोड (500 तक) एवं क्रम')}</span>
-            </Link>
+            <>
+              <button
+                type="button"
+                onClick={() => setUploadPanelOpen((o) => !o)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+              >
+                <Upload className="w-4 h-4" />
+                <span>{t(language, 'Photo & Video Upload Block', 'फ़ोटो व वीडियो अपलोड ब्लॉक')}</span>
+              </button>
+
+              <Link
+                to="/admin?tab=media"
+                className="inline-flex items-center gap-2 px-4 py-2.5 border border-[#4A0E17] bg-[#F3EAD8] hover:bg-[#e5d8bc] text-[#4A0E17] text-xs font-semibold transition-colors"
+              >
+                <Settings className="w-4 h-4" />
+                <span>{t(language, 'Batch Upload (Up to 500) & Reorder', 'बैच अपलोड (500 तक) एवं क्रम')}</span>
+              </Link>
+            </>
           )}
         </div>
       </div>
 
-      {/* Dedicated Photo & Video Upload Option Block on Gallery Page */}
-      {uploadPanelOpen && (
+      {/* Dedicated Photo & Video Upload Option Block (Admin Only) */}
+      {isAdmin && uploadPanelOpen && (
         <section className="bg-white border-2 border-[#C59B38] p-5 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
@@ -632,7 +781,7 @@ export function PhotoGalleryPage() {
             </button>
           </div>
 
-          {!isAdmin && <AdminAccessRequestBox compact />}
+          {!isAdmin && <AdminLoginBox compact />}
 
           <div className="flex flex-wrap items-center gap-3 text-xs">
             <div className="flex items-center gap-2">
@@ -652,7 +801,9 @@ export function PhotoGalleryPage() {
               type="file"
               multiple
               accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
-              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              onChange={(e) => {
+                void stageGalleryFiles(e.target.files, 'image');
+              }}
               className="hidden"
             />
             <input
@@ -660,7 +811,9 @@ export function PhotoGalleryPage() {
               type="file"
               multiple
               accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
-              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              onChange={(e) => {
+                void stageGalleryFiles(e.target.files, 'video');
+              }}
               className="hidden"
             />
             <input
@@ -668,7 +821,9 @@ export function PhotoGalleryPage() {
               type="file"
               multiple
               accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
-              onChange={(e) => handleGalleryDirectUpload(e.target.files)}
+              onChange={(e) => {
+                void stageGalleryFiles(e.target.files);
+              }}
               className="hidden"
             />
 
@@ -679,7 +834,7 @@ export function PhotoGalleryPage() {
               className="inline-flex items-center gap-2 px-4 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white font-semibold disabled:opacity-60"
             >
               <ImageIcon className="w-4 h-4" />
-              <span>{t(language, 'Upload Photos', 'फ़ोटो अपलोड करें')}</span>
+              <span>{t(language, 'Select Multiple Photos', 'कई फ़ोटो चुनें')}</span>
             </button>
 
             <button
@@ -689,7 +844,7 @@ export function PhotoGalleryPage() {
               className="inline-flex items-center gap-2 px-4 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] font-semibold disabled:opacity-60"
             >
               <Film className="w-4 h-4" />
-              <span>{t(language, 'Upload Videos', 'वीडियो अपलोड करें')}</span>
+              <span>{t(language, 'Select Videos', 'वीडियो चुनें')}</span>
             </button>
 
             <button
@@ -724,10 +879,10 @@ export function PhotoGalleryPage() {
             onDrop={(e) => {
               e.preventDefault();
               setUploadDragActive(false);
-              handleGalleryDirectUpload(e.dataTransfer.files);
+              void stageGalleryFiles(e.dataTransfer.files);
             }}
             onClick={() => !galleryUploading && galleryUploadRef.current?.click()}
-            className={`border-2 border-dashed p-7 text-center cursor-pointer transition-colors ${
+            className={`border-2 border-dashed p-6 text-center cursor-pointer transition-colors ${
               uploadDragActive
                 ? 'border-[#E66C14] bg-[#FEF3C7]/60'
                 : 'border-[#C59B38]/65 bg-[#FBF7EE] hover:bg-[#F3EAD8]'
@@ -735,15 +890,120 @@ export function PhotoGalleryPage() {
           >
             <Upload className="w-7 h-7 text-[#4A0E17] mx-auto mb-2" />
             <p className="text-sm font-semibold text-[#2A0A10]">
-              {galleryUploading
-                ? `${t(language, 'Uploading to Temple Gallery...', 'गैलरी में अपलोड हो रहा है...')} ${galleryUploadPct}%`
-                : t(
-                    language,
-                    'Click to Browse or Drag & Drop Multiple Photos & Videos Here',
-                    'एक साथ कई फ़ोटो और वीडियो यहाँ क्लिक करके चुनें या ड्रैग करके छोड़ें'
-                  )}
+              {t(
+                language,
+                'Click to Browse or Drag & Drop Multiple Photos & Videos Here to Preview Before Upload',
+                'एक साथ कई फ़ोटो और वीडियो यहाँ क्लिक करके चुनें या ड्रैग करके छोड़ें (अपलोड से पहले प्रीव्यू देखें)'
+              )}
             </p>
           </div>
+
+          {/* Staged Preview Cards + Remove + Per-File Progress */}
+          {stagedMedia.length > 0 && (
+            <div className="border border-[#C59B38]/45 bg-[#FBF7EE] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-bold text-[#4A0E17]">
+                  {t(
+                    language,
+                    `Selected Files Ready (${stagedMedia.length})`,
+                    `अपलोड हेतु चयनित फ़ाइलें (${stagedMedia.length})`
+                  )}
+                </span>
+                <div className="flex items-center gap-2">
+                  {!galleryUploading && (
+                    <button
+                      type="button"
+                      onClick={clearStagedMedia}
+                      className="px-3 py-1.5 border border-[#C59B38]/50 bg-white text-[#991B1B] font-semibold"
+                    >
+                      {t(language, 'Clear All', 'सभी हटाएँ')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={galleryUploading || !isAdmin}
+                    onClick={handleGalleryDirectUpload}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white font-semibold disabled:opacity-50"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {galleryUploading
+                        ? t(language, 'Uploading Files...', 'अपलोड हो रहा है...')
+                        : t(language, 'Upload & Publish Selected Files', 'चयनित फ़ाइलें अपलोड करें')}
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                {stagedMedia.map((item) => (
+                  <div
+                    key={item.id}
+                    className="border border-[#C59B38]/45 bg-white overflow-hidden flex flex-col"
+                  >
+                    <div className="relative aspect-[4/3] bg-[#2B070D] flex items-center justify-center">
+                      {item.kind === 'image' ? (
+                        <img
+                          src={item.previewUrl}
+                          alt={item.file.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <video
+                          src={item.previewUrl}
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                      )}
+                      <span className="absolute top-1 left-1 px-1.5 py-0.5 bg-[#2B070D]/85 text-[#F6DF9B] text-[9px] font-semibold uppercase">
+                        {item.kind}
+                      </span>
+                      {!galleryUploading && (
+                        <button
+                          type="button"
+                          onClick={() => removeStagedMediaItem(item.id)}
+                          className="absolute top-1 right-1 p-0.5 bg-[#DC2626] text-white"
+                          aria-label={t(language, 'Remove file', 'हटाएँ')}
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                    <div className="p-1.5 space-y-1">
+                      <p className="text-[10px] font-semibold text-[#2A0A10] truncate">
+                        {item.file.name}
+                      </p>
+                      <div className="w-full h-1.5 bg-[#E5DEC9]">
+                        <div
+                          className={`h-1.5 transition-all ${
+                            item.status === 'error'
+                              ? 'bg-[#DC2626]'
+                              : item.status === 'done'
+                              ? 'bg-[#16A34A]'
+                              : 'bg-[#E66C14]'
+                          }`}
+                          style={{ width: `${item.progress}%` }}
+                        />
+                      </div>
+                      <p className="text-[9px] font-mono-nums text-[#5C3A31] flex justify-between">
+                        <span>{formatFileSize(item.file.size)}</span>
+                        <span>
+                          {item.status === 'done'
+                            ? '100%'
+                            : item.status === 'uploading'
+                            ? `${item.progress}%`
+                            : item.status === 'error'
+                            ? 'Error'
+                            : 'Ready'}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </section>
       )}
 
@@ -1096,14 +1356,26 @@ export function PhotoGalleryPage() {
                     onClick={handleSelectForStage}
                     className="group relative aspect-[4/3] w-full bg-[#2B070D] overflow-hidden text-left focus-visible:outline-2 focus-visible:outline-[#4A0E17]"
                   >
-                    <img
-                      src={item.thumbnailUrl}
-                      alt={item.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    />
+                    {item.kind === 'photo' ? (
+                      <DeityArtwork
+                        imageUrl={item.thumbnailUrl}
+                        name={item.title}
+                        hindiName={item.title}
+                        className="w-full h-full group-hover:scale-105 transition-transform duration-300"
+                      />
+                    ) : (
+                      <img
+                        src={item.thumbnailUrl}
+                        alt={item.title}
+                        loading="lazy"
+                        decoding="async"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          e.currentTarget.src = EVENING_AARTI_IMAGE;
+                        }}
+                        className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                      />
+                    )}
                     <span className="absolute top-3 left-3 px-2 py-0.5 bg-[#2B070D]/85 border border-[#C59B38]/50 text-[#F6DF9B] text-[10px] font-semibold uppercase tracking-wider">
                       {item.kind === 'photo'
                         ? t(language, 'Photo', 'फ़ोटो')

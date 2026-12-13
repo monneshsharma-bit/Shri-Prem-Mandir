@@ -261,6 +261,10 @@
           "type": "string",
           "maxLength": 80
         },
+        "fileHash": {
+          "type": "string",
+          "maxLength": 80
+        },
         "sourceDevice": {
           "type": "string",
           "maxLength": 40

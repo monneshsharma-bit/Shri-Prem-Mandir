@@ -1,8 +1,16 @@
-import { auth } from '../firebase';
+import {
+  deleteObject,
+  getDownloadURL,
+  ref as storageRef,
+  uploadBytesResumable,
+} from 'firebase/storage';
+import { auth, isAuthorizedAdminEmail, storage } from '../firebase';
 
 export const MAX_MEDIA_FILE_BYTES = 150 * 1024 * 1024; // 150 MB
-const CHUNK_SIZE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB per chunk (avoids proxy/Cloud Run 32MB limit)
+const CHUNK_SIZE_BYTES = 1.5 * 1024 * 1024; // 1.5 MB per chunk (avoids proxy/Cloud Run body limit)
 const CHUNK_UPLOAD_THRESHOLD_BYTES = 2 * 1024 * 1024; // Files > 2 MB automatically upload in chunks
+const IMAGE_OPTIMIZE_MIN_BYTES = 220 * 1024; // Optimize photos above 220 KB
+const IMAGE_MAX_DIMENSION = 1920;
 
 export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/jpeg',
@@ -20,6 +28,33 @@ export const ALLOWED_VIDEO_MIME_TYPES = new Set([
 
 export const ALLOWED_IMAGE_EXTENSIONS = /\.(jpe?g|png|webp|gif)$/i;
 export const ALLOWED_VIDEO_EXTENSIONS = /\.(mp4|webm|mov)$/i;
+
+let cachedExpressHealth: { ok: boolean; checkedAt: number } | null = null;
+let memoryOtpTokenGetter: (() => string | null) | null = null;
+
+export function setMediaAuthTokenProvider(getter: () => string | null) {
+  memoryOtpTokenGetter = getter;
+}
+
+async function resolveAdminBearerToken(): Promise<{ token: string | null; usingOtpCookie: boolean }> {
+  // 1. Check in-memory OTP Admin 2 session token first if present
+  const otpToken = memoryOtpTokenGetter ? memoryOtpTokenGetter() : null;
+  if (otpToken) {
+    return { token: otpToken, usingOtpCookie: true };
+  }
+
+  // 2. Check Authorized Admin Firebase session (Admin 1 or Admin 2)
+  const currentUser = auth.currentUser;
+  if (currentUser && isAuthorizedAdminEmail(currentUser.email)) {
+    const firebaseToken = await currentUser.getIdToken(true);
+    if (firebaseToken) {
+      return { token: firebaseToken, usingOtpCookie: false };
+    }
+  }
+
+  // 3. Fallback to HttpOnly cookie check (if OTP cookie exists without in-memory token yet)
+  return { token: null, usingOtpCookie: true };
+}
 
 export function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
@@ -44,7 +79,9 @@ export function validateMediaFile(
   if (!kind) {
     return {
       valid: false,
-      error: `Unsupported file format (${file.name}). Allowed: JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV.`,
+      error: `Unsupported file format (${file.name}). Allowed: JPG, JPEG, PNG, WEBP${
+        expectedKind === 'image' ? '' : ', GIF, MP4, WEBM, MOV'
+      }.`,
     };
   }
   if (expectedKind && kind !== expectedKind) {
@@ -52,7 +89,7 @@ export function validateMediaFile(
       valid: false,
       error:
         expectedKind === 'image'
-          ? `Please choose an image file (JPG, PNG, WEBP, GIF) instead of ${file.name}.`
+          ? `Please choose an image file (JPG, JPEG, PNG, WEBP, GIF) instead of ${file.name}.`
           : `Please choose a video file (MP4, WEBM, MOV) instead of ${file.name}.`,
     };
   }
@@ -63,6 +100,92 @@ export function validateMediaFile(
     };
   }
   return { valid: true, kind };
+}
+
+export async function computeFileFingerprint(file: File): Promise<string> {
+  try {
+    if (typeof crypto !== 'undefined' && crypto.subtle && typeof file.arrayBuffer === 'function') {
+      const buf = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest('SHA-256', buf);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+  } catch {
+    // Fallback below
+  }
+  return `fallback-${file.name.toLowerCase()}-${file.size}-${file.lastModified}`;
+}
+
+export async function optimizeImageFile(
+  file: File,
+  maxDimension = IMAGE_MAX_DIMENSION,
+  quality = 0.86
+): Promise<File> {
+  if (
+    detectMediaKind(file) !== 'image' ||
+    file.type === 'image/gif' ||
+    /\.gif$/i.test(file.name)
+  ) {
+    return file;
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image decode failed'));
+      el.src = objectUrl;
+    });
+
+    const maxNatural = Math.max(img.naturalWidth, img.naturalHeight);
+    if (!maxNatural) return file;
+
+    const needsResize = maxNatural > maxDimension;
+    if (!needsResize && file.size <= IMAGE_OPTIMIZE_MIN_BYTES) {
+      return file;
+    }
+
+    const scale = needsResize ? maxDimension / maxNatural : 1;
+    const width = Math.max(1, Math.round(img.naturalWidth * scale));
+    const height = Math.max(1, Math.round(img.naturalHeight * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return file;
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const targetMime =
+      file.type === 'image/png' || file.type === 'image/webp' || /\.(png|webp)$/i.test(file.name)
+        ? 'image/webp'
+        : 'image/jpeg';
+
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), targetMime, quality)
+    );
+    if (!blob) return file;
+
+    if (!needsResize && blob.size >= file.size * 0.95) {
+      return file;
+    }
+
+    const ext = targetMime === 'image/webp' ? '.webp' : '.jpg';
+    const stem = file.name.replace(/\.[^/.]+$/, '') || 'photo';
+    return new File([blob], `${stem}${ext}`, {
+      type: targetMime,
+      lastModified: file.lastModified,
+    });
+  } catch {
+    return file;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
 }
 
 export async function generateImageThumbnail(file: File, maxWidth = 480): Promise<File | null> {
@@ -91,14 +214,16 @@ export async function generateImageThumbnail(file: File, maxWidth = 480): Promis
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(img, 0, 0, width, height);
 
     const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.8)
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.82)
     );
     if (!blob) return null;
 
-    return new File([blob], `thumb-${Date.now()}.jpg`, { type: 'image/jpeg' });
+    return new File([blob], `thumb-${Date.now()}.webp`, { type: 'image/webp' });
   } catch {
     return null;
   } finally {
@@ -164,6 +289,8 @@ export interface UploadedMediaResult {
   kind: 'image' | 'video';
   mimeType: string;
   size: number;
+  fileHash: string;
+  optimizedFromSize?: number;
 }
 
 interface ServerFileInfo {
@@ -177,16 +304,73 @@ function sleep(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+async function isExpressUploadAvailable(): Promise<boolean> {
+  if (cachedExpressHealth && Date.now() - cachedExpressHealth.checkedAt < 25000) {
+    return cachedExpressHealth.ok;
+  }
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 3000);
+    const res = await fetch('/api/media/health', { signal: controller.signal });
+    window.clearTimeout(timer);
+    const ctype = res.headers.get('content-type') || '';
+    const ok = res.ok && ctype.includes('application/json') && Boolean(((await res.json()) as { ok?: boolean })?.ok);
+    cachedExpressHealth = { ok, checkedAt: Date.now() };
+    return ok;
+  } catch {
+    cachedExpressHealth = { ok: false, checkedAt: Date.now() };
+    return false;
+  }
+}
+
+function safeStorageFilename(file: File): string {
+  const clean = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const stamp = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  return `${stamp}_${clean.slice(-80) || 'media'}`;
+}
+
+async function uploadFileToFirebaseStorage(
+  file: File,
+  folderPath: string,
+  onProgress?: (pct: number) => void
+): Promise<string> {
+  const cleanFolder = folderPath.replace(/^\/+|\/+$/g, '') || 'temple_media/media';
+  const fileRef = storageRef(storage, `${cleanFolder}/${safeStorageFilename(file)}`);
+  const task = uploadBytesResumable(fileRef, file, {
+    contentType: file.type || 'application/octet-stream',
+    cacheControl: 'public, max-age=31536000',
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    task.on(
+      'state_changed',
+      (snap) => {
+        if (onProgress && snap.totalBytes > 0) {
+          onProgress(Math.min(99, Math.round((snap.bytesTransferred / snap.totalBytes) * 100)));
+        }
+      },
+      (err) => reject(err),
+      () => resolve()
+    );
+  });
+
+  return getDownloadURL(task.snapshot.ref);
+}
+
 function sendXhrForm(
   url: string,
   formData: FormData,
-  token: string,
+  token: string | null,
   onProgress?: (loaded: number, total: number) => void
 ): Promise<{ status: number; responseText: string }> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
-    xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('X-Requested-With', 'ShriPremMandir');
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
     xhr.timeout = 120000;
 
     if (onProgress) {
@@ -206,7 +390,7 @@ function sendXhrForm(
 
 async function uploadSmallFileDirect(
   file: File,
-  token: string,
+  token: string | null,
   onProgress?: (pct: number) => void
 ): Promise<ServerFileInfo> {
   const maxAttempts = 3;
@@ -243,17 +427,24 @@ async function uploadSmallFileDirect(
           return undefined;
         }
       })();
-      if (status === 401 || status === 403 || status === 400) {
-        throw new Error(errMsg || `Upload rejected (${status}).`);
+      if (status === 401 || status === 403 || status === 400 || status === 404) {
+        throw new Error(errMsg || `Upload endpoint unavailable (${status}).`);
       }
       throw new Error(errMsg || `Upload failed (${status}).`);
     } catch (err) {
       lastError = err instanceof Error ? err : new Error('Upload failed.');
-      if (lastError.message.includes('rejected') || lastError.message.includes('Authentication')) {
+      if (
+        lastError.message.includes('Access denied') ||
+        lastError.message.includes('Authentication') ||
+        lastError.message.includes('Authorized') ||
+        lastError.message.includes('(401)') ||
+        lastError.message.includes('(403)') ||
+        lastError.message.includes('(404)')
+      ) {
         throw lastError;
       }
       if (attempt < maxAttempts) {
-        await sleep(600 * attempt);
+        await sleep(500 * attempt);
       }
     }
   }
@@ -263,7 +454,7 @@ async function uploadSmallFileDirect(
 
 async function uploadFileInChunks(
   file: File,
-  token: string,
+  token: string | null,
   onProgress: (pct: number) => void
 ): Promise<ServerFileInfo> {
   const uploadId = `u_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -290,7 +481,8 @@ async function uploadFileInChunks(
           formData,
           token,
           (loaded, total) => {
-            const completedBytes = start + Math.min(chunkBlob.size, (loaded / Math.max(1, total)) * chunkBlob.size);
+            const completedBytes =
+              start + Math.min(chunkBlob.size, (loaded / Math.max(1, total)) * chunkBlob.size);
             onProgress(Math.min(95, Math.round((completedBytes / file.size) * 95)));
           }
         );
@@ -307,21 +499,22 @@ async function uploadFileInChunks(
             return undefined;
           }
         })();
-        if (status === 401 || status === 403 || status === 400) {
-          throw new Error(errMsg || `Upload rejected (${status}).`);
+        if (status === 401 || status === 403 || status === 400 || status === 404) {
+          throw new Error(errMsg || `Upload endpoint unavailable (${status}).`);
         }
         throw new Error(errMsg || `Chunk upload failed (${status}).`);
       } catch (err) {
         lastChunkErr = err instanceof Error ? err : new Error('Chunk upload error.');
         if (
-          lastChunkErr.message.includes('rejected') ||
-          lastChunkErr.message.includes('privileges') ||
-          lastChunkErr.message.includes('Authentication')
+          lastChunkErr.message.includes('Access denied') ||
+          lastChunkErr.message.includes('Authentication') ||
+          lastChunkErr.message.includes('Authorized') ||
+          lastChunkErr.message.includes('(404)')
         ) {
           throw lastChunkErr;
         }
         if (attempt < 3) {
-          await sleep(700 * attempt);
+          await sleep(600 * attempt);
         }
       }
     }
@@ -335,8 +528,10 @@ async function uploadFileInChunks(
 
   const completeRes = await fetch('/api/media/upload-complete', {
     method: 'POST',
+    credentials: 'include',
     headers: {
-      Authorization: `Bearer ${token}`,
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      'X-Requested-With': 'ShriPremMandir',
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({
@@ -369,36 +564,108 @@ async function uploadFileInChunks(
 export async function uploadMediaWithProgress(
   file: File,
   thumbnailFile: File | null,
-  onProgress: (pct: number) => void
+  onProgress: (pct: number) => void,
+  folderPath = 'temple_media/media'
 ): Promise<UploadedMediaResult> {
-  const token = await auth.currentUser?.getIdToken(true);
-  if (!token) {
-    throw new Error('Administrator authentication required.');
+  const { token } = await resolveAdminBearerToken();
+
+  const kind = detectMediaKind(file);
+  if (!kind) {
+    throw new Error(`Unsupported file format (${file.name}). Allowed: JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV.`);
   }
 
-  const primary =
-    file.size > CHUNK_UPLOAD_THRESHOLD_BYTES
-      ? await uploadFileInChunks(file, token, onProgress)
-      : await uploadSmallFileDirect(file, token, onProgress);
+  const fileHash = await computeFileFingerprint(file);
+  const uploadFile = kind === 'image' ? await optimizeImageFile(file) : file;
+  const optimizedFromSize = uploadFile.size < file.size ? file.size : undefined;
 
-  let thumbUrl = primary.kind === 'image' ? primary.url : '';
-  if (thumbnailFile) {
-    try {
-      const thumbUploaded = await uploadSmallFileDirect(thumbnailFile, token);
-      if (thumbUploaded.url) {
-        thumbUrl = thumbUploaded.url;
+  // Tier 1: Direct Express Backend Storage (/api/media/*) — immediate, reliable across Admin 1 & OTP Admin 2, zero CORS stalls
+  const expressUp = await isExpressUploadAvailable();
+  if (expressUp) {
+    const primary =
+      uploadFile.size > CHUNK_UPLOAD_THRESHOLD_BYTES
+        ? await uploadFileInChunks(uploadFile, token, onProgress)
+        : await uploadSmallFileDirect(uploadFile, token, onProgress);
+
+    let thumbUrl = primary.kind === 'image' ? primary.url : '';
+    if (thumbnailFile) {
+      try {
+        const thumbUploaded = await uploadSmallFileDirect(thumbnailFile, token);
+        if (thumbUploaded.url) {
+          thumbUrl = thumbUploaded.url;
+        }
+      } catch {
+        // Optional thumbnail failure must not block primary upload
       }
+    }
+
+    onProgress(100);
+    return {
+      url: primary.url,
+      thumbUrl,
+      kind: primary.kind,
+      mimeType: primary.mimeType || uploadFile.type || file.type,
+      size: primary.size || uploadFile.size,
+      fileHash,
+      optimizedFromSize,
+    };
+  }
+
+  // Tier 2: Firebase Cloud Storage fallback when backend Express server is unavailable
+  if (auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email)) {
+    const storageFolder =
+      folderPath || (kind === 'video' ? 'temple_media/videos' : 'temple_media/images');
+    const primaryUrl = await uploadFileToFirebaseStorage(uploadFile, storageFolder, onProgress);
+
+    let thumbUrl = kind === 'image' ? primaryUrl : '';
+    if (thumbnailFile) {
+      try {
+        thumbUrl = await uploadFileToFirebaseStorage(thumbnailFile, 'temple_media/thumbs');
+      } catch {
+        // Optional thumbnail failure must not block primary upload
+      }
+    }
+
+    onProgress(100);
+    return {
+      url: primaryUrl,
+      thumbUrl,
+      kind,
+      mimeType: uploadFile.type || file.type || (kind === 'image' ? 'image/jpeg' : 'video/mp4'),
+      size: uploadFile.size,
+      fileHash,
+      optimizedFromSize,
+    };
+  }
+
+  throw new Error(
+    'Unable to reach temple media upload server. Please ensure you are signed in as an authorized Mandir Admin and try again.'
+  );
+}
+
+export async function deleteRemoteMediaIfOwned(url: string): Promise<void> {
+  if (!url) return;
+  if (url.startsWith('/uploads/media/')) {
+    const { token } = await resolveAdminBearerToken();
+    const filename = url.split('/').pop();
+    if (filename) {
+      await fetch(`/api/media/${encodeURIComponent(filename)}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          'X-Requested-With': 'ShriPremMandir',
+        },
+      }).catch(() => {});
+    }
+    return;
+  }
+
+  if (url.includes('firebasestorage.googleapis.com') || url.includes('.firebasestorage.app')) {
+    try {
+      const objRef = storageRef(storage, url);
+      await deleteObject(objRef);
     } catch {
-      // Never block primary media upload if optional thumbnail upload fails
+      // Ignore storage cleanup error
     }
   }
-
-  onProgress(100);
-  return {
-    url: primary.url,
-    thumbUrl,
-    kind: primary.kind,
-    mimeType: primary.mimeType || file.type,
-    size: primary.size || file.size,
-  };
 }

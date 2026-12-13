@@ -17,6 +17,8 @@ export const NAV_LABELS: Record<string, { en: string; hi: string }> = {
   '/festivals': { en: 'Festivals & Events', hi: 'पर्व एवं उत्सव' },
   '/contact': { en: 'Contact Us', hi: 'संपर्क करें' },
   '/admin': { en: 'Admin Dashboard', hi: 'एडमिन डैशबोर्ड' },
+  '/login': { en: 'Admin Login', hi: 'एडमिन लॉगिन' },
+  '/account': { en: 'Account Settings', hi: 'खाता सेटिंग्स' },
 };
 
 export const DEITY_HI_MAP: Record<

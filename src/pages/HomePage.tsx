@@ -40,11 +40,10 @@ import {
 import {
   auth,
   db,
-  handleFirestoreError,
-  OperationType,
+  isAuthorizedAdminEmail,
 } from '../firebase';
 import { useTemple } from '../context/TempleContext';
-import { AdminAccessRequestBox } from '../components/AdminAccessRequestBox';
+import { AdminLoginBox } from '../components/AdminLoginBox';
 import { AdminImageControl } from '../components/AdminImageControl';
 import { DeityArtwork } from '../components/DeityArtwork';
 import { LedFootfallCounter } from '../components/LedFootfallCounter';
@@ -69,6 +68,7 @@ import {
 } from '../types';
 import { clampString, detectDeviceSource, generateRecordId, sanitizeId } from '../utils/templeUtils';
 import {
+  computeFileFingerprint,
   formatFileSize,
   generateImageThumbnail,
   uploadMediaWithProgress,
@@ -90,30 +90,57 @@ export function HomePage() {
     notifications,
     visitorSummary,
     isAdmin,
+    activeAdminProfile,
     openDonationModal,
     refreshPublicData,
     replaceWebsiteImage,
+    saveTempleMutation,
   } = useTemple();
+
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
 
   const [showOldNotifications, setShowOldNotifications] = useState(false);
 
   // Latest Photos Browse + Drag & Drop / Gallery Drop State (Admin only)
   const latestPhotoInputRef = useRef<HTMLInputElement>(null);
   const wallpaperMultiInputRef = useRef<HTMLInputElement>(null);
+  const [stagedLatestFiles, setStagedLatestFiles] = useState<
+    Array<{
+      id: string;
+      file: File;
+      previewUrl: string;
+      fileHash: string;
+      progress: number;
+      status: 'pending' | 'uploading' | 'done' | 'error';
+      error?: string;
+    }>
+  >([]);
+  const stagedLatestRef = useRef(stagedLatestFiles);
+  stagedLatestRef.current = stagedLatestFiles;
   const [latestUploading, setLatestUploading] = useState(false);
-  const [latestUploadProgress, setLatestUploadProgress] = useState(0);
   const [latestFeedback, setLatestFeedback] = useState('');
   const [latestError, setLatestError] = useState('');
   const [latestDropActive, setLatestDropActive] = useState(false);
   const [heroDropActive, setHeroDropActive] = useState(false);
   const [dragDeityId, setDragDeityId] = useState<string | null>(null);
+  const [deityDropError, setDeityDropError] = useState('');
 
   // Multi-Photo Wallpaper Slideshow Modal State
   const [wallpaperModalOpen, setWallpaperModalOpen] = useState(false);
   const [selectedSlideIds, setSelectedSlideIds] = useState<string[]>([]);
   const [stagedWallpaperFiles, setStagedWallpaperFiles] = useState<
-    Array<{ file: File; previewUrl: string }>
+    Array<{
+      id: string;
+      file: File;
+      previewUrl: string;
+      fileHash: string;
+      progress: number;
+      status: 'pending' | 'uploading' | 'done' | 'error';
+      error?: string;
+    }>
   >([]);
+  const stagedWallpaperRef = useRef(stagedWallpaperFiles);
+  stagedWallpaperRef.current = stagedWallpaperFiles;
   const [slideSpeedSec, setSlideSpeedSec] = useState<SlideDurationSeconds>(
     websiteSettings.gallerySlideDuration || 5
   );
@@ -122,6 +149,13 @@ export function HomePage() {
   const [wallpaperErr, setWallpaperErr] = useState('');
   const [wallpaperSuccess, setWallpaperSuccess] = useState('');
   const [wallpaperDragOver, setWallpaperDragOver] = useState(false);
+
+  useEffect(() => {
+    return () => {
+      stagedLatestRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+      stagedWallpaperRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    };
+  }, []);
 
   // Inline Festival Manager State (Admin only)
   const [festivalEditorOpen, setFestivalEditorOpen] = useState(false);
@@ -226,13 +260,21 @@ export function HomePage() {
       ? DEFAULT_SETTINGS_HI.contactPerson
       : websiteSettings.contactPerson;
 
+  const existingPhotoHashes = useMemo(() => {
+    const set = new Set<string>();
+    galleryPhotos.forEach((p) => {
+      if (p.fileHash) set.add(p.fileHash);
+    });
+    return set;
+  }, [galleryPhotos]);
+
   // Open Multi-Photo Wallpaper & Slideshow Modal
   const openWallpaperSlideshowModal = () => {
     const currentlyFeaturedIds = approvedPhotos
       .filter((p) => p.isSliderFeatured)
       .map((p) => p.id);
     setSelectedSlideIds(currentlyFeaturedIds);
-    stagedWallpaperFiles.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    stagedWallpaperRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
     setStagedWallpaperFiles([]);
     setSlideSpeedSec(websiteSettings.gallerySlideDuration || 5);
     setWallpaperErr('');
@@ -244,7 +286,7 @@ export function HomePage() {
 
   const closeWallpaperModal = () => {
     if (wallpaperSaving) return;
-    stagedWallpaperFiles.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    stagedWallpaperRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
     setStagedWallpaperFiles([]);
     setWallpaperErr('');
     setWallpaperSuccess('');
@@ -258,46 +300,87 @@ export function HomePage() {
     );
   };
 
-  const addStagedWallpaperFiles = (filesList: FileList | null) => {
+  const addStagedWallpaperFiles = async (filesList: FileList | null) => {
     if (!filesList || filesList.length === 0) return;
     setWallpaperErr('');
-    const next: Array<{ file: File; previewUrl: string }> = [];
+    const currentHashes = new Set(stagedWallpaperRef.current.map((s) => s.fileHash));
+    const currentNames = new Set(
+      stagedWallpaperRef.current.map((s) => `${s.file.name.toLowerCase()}:${s.file.size}`)
+    );
+
+    const next: Array<{
+      id: string;
+      file: File;
+      previewUrl: string;
+      fileHash: string;
+      progress: number;
+      status: 'pending' | 'uploading' | 'done' | 'error';
+      error?: string;
+    }> = [];
+    const warnings: string[] = [];
+
     for (const f of Array.from(filesList).slice(0, 25)) {
       const check = validateMediaFile(f, 'image');
-      if (check.valid) {
-        next.push({ file: f, previewUrl: URL.createObjectURL(f) });
+      if (!check.valid) {
+        warnings.push(check.error || f.name);
+        continue;
       }
+      const nameKey = `${f.name.toLowerCase()}:${f.size}`;
+      const hash = await computeFileFingerprint(f);
+      if (currentHashes.has(hash) || currentNames.has(nameKey)) {
+        warnings.push(
+          t(language, `Skipped duplicate in queue: ${f.name}`, `डुप्लीकेट फ़ोटो छोड़ी गई: ${f.name}`)
+        );
+        continue;
+      }
+      if (existingPhotoHashes.has(hash)) {
+        warnings.push(
+          t(
+            language,
+            `Already in Temple Gallery (select from Step 1 above): ${f.name}`,
+            `यह फ़ोटो पहले से गैलरी में मौजूद है: ${f.name}`
+          )
+        );
+        continue;
+      }
+      currentHashes.add(hash);
+      currentNames.add(nameKey);
+      next.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file: f,
+        previewUrl: URL.createObjectURL(f),
+        fileHash: hash,
+        progress: 0,
+        status: 'pending',
+      });
     }
-    if (next.length === 0) {
-      setWallpaperErr(
-        t(
-          language,
-          'Please choose valid image files (JPG, PNG, WEBP, GIF).',
-          'कृपया मान्य फ़ोटो फ़ाइल चुनें (JPG, PNG, WEBP, GIF)।'
-        )
-      );
-      return;
+
+    if (warnings.length > 0) {
+      setWallpaperErr(warnings.slice(0, 3).join(' '));
     }
-    setStagedWallpaperFiles((prev) => [...prev, ...next]);
+    if (next.length > 0) {
+      setStagedWallpaperFiles((prev) => [...prev, ...next]);
+    }
     if (wallpaperMultiInputRef.current) wallpaperMultiInputRef.current.value = '';
   };
 
-  const removeStagedWallpaperFile = (index: number) => {
+  const removeStagedWallpaperFile = (id: string) => {
+    if (wallpaperSaving) return;
     setStagedWallpaperFiles((prev) => {
-      const target = prev[index];
+      const target = prev.find((item) => item.id === id);
       if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((_, i) => i !== index);
+      return prev.filter((item) => item.id !== id);
     });
   };
 
   // Save multi-selected Gallery photos + newly uploaded files into Hero Slideshow
   const handleSaveWallpaperSlideshow = async () => {
-    if (!isAdmin || !auth.currentUser) {
+    if (!isAdmin || !activeAdminProfile) {
       setWallpaperErr(
         t(
           language,
-          'Please sign in with an authorized Admin or approved Gmail account first to save slideshow changes.',
-          'स्लाइडशो सहेजने के लिए पहले अधिकृत एडमिन या अनुमोदित जीमेल खाते से साइन इन करें।'
+          'Please sign in with an authorized Mandir Admin account first.',
+          'स्लाइडशो सहेजने के लिए पहले अधिकृत मंदिर एडमिन खाते से साइन इन करें।'
         )
       );
       return;
@@ -318,126 +401,88 @@ export function HomePage() {
     setWallpaperSuccess('');
     setWallpaperUploadPct(5);
 
-    const uid = auth.currentUser.uid;
+    const uid = activeAdminProfile.uid;
     const device = detectDeviceSource();
 
     try {
-      // 1. Upload any newly selected PC/Mobile photos first
+      // 1. Upload any newly selected PC/Mobile photos first with per-photo progress
       const uploadedNewPhotos: GalleryPhoto[] = [];
       for (let i = 0; i < stagedWallpaperFiles.length; i++) {
-        const { file } = stagedWallpaperFiles[i];
-        const thumbFile = await generateImageThumbnail(file, 480);
-        const uploaded = await uploadMediaWithProgress(file, thumbFile, (pct) =>
-          setWallpaperUploadPct(
-            Math.round(((i + pct / 100) / Math.max(1, stagedWallpaperFiles.length)) * 85)
-          )
+        const item = stagedWallpaperFiles[i];
+        setStagedWallpaperFiles((prev) =>
+          prev.map((s) => (s.id === item.id ? { ...s, status: 'uploading', progress: 8 } : s))
         );
-        const newId = generateRecordId('PHO');
-        const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
-        uploadedNewPhotos.push({
-          id: newId,
-          title: clampString(baseTitle || 'Temple Wallpaper Slide', 120),
-          album: 'Temple Chronicles',
-          caption: 'Hero Wallpaper Slideshow',
-          imageUrl: uploaded.url,
-          thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-          sortOrder: selectedSlideIds.length + i + 1,
-          fileSize: uploaded.size,
-          mimeType: uploaded.mimeType,
-          sourceDevice: device,
-          status: 'approved',
-          isSliderFeatured: true,
-          uploadedBy: uid,
-        });
+        try {
+          const thumbFile = await generateImageThumbnail(item.file, 480);
+          const uploaded = await uploadMediaWithProgress(item.file, thumbFile, (pct) => {
+            setStagedWallpaperFiles((prev) =>
+              prev.map((s) => (s.id === item.id ? { ...s, progress: pct } : s))
+            );
+            setWallpaperUploadPct(
+              Math.round(((i + pct / 100) / Math.max(1, stagedWallpaperFiles.length)) * 85)
+            );
+          });
+          setStagedWallpaperFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'done', progress: 100 } : s))
+          );
+
+          const newId = generateRecordId('PHO');
+          const baseTitle = item.file.name
+            .replace(/\.[^/.]+$/, '')
+            .replace(/[_-]+/g, ' ')
+            .slice(0, 80);
+          uploadedNewPhotos.push({
+            id: newId,
+            title: clampString(baseTitle || 'Temple Wallpaper Slide', 120),
+            album: 'Temple Chronicles',
+            caption: 'Hero Wallpaper Slideshow',
+            imageUrl: uploaded.url,
+            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+            fileHash: uploaded.fileHash || item.fileHash,
+            sortOrder: selectedSlideIds.length + i + 1,
+            fileSize: uploaded.size,
+            mimeType: uploaded.mimeType,
+            sourceDevice: device,
+            status: 'approved',
+            isSliderFeatured: true,
+            uploadedBy: uid,
+          });
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : 'Upload failed';
+          setStagedWallpaperFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'error', error: msg } : s))
+          );
+          throw itemErr;
+        }
       }
 
-      // 2. Inspect Firestore gallery docs so existing or default gallery items stay intact
-      const existingSnap = await getDocs(collection(db, 'gallery'));
-      const existingIds = new Set(existingSnap.docs.map((d) => d.id));
-      const existingMap = new Map(
-        existingSnap.docs.map((d) => [d.id, d.data() as GalleryPhoto])
-      );
-
+      // 2. Always persist across BOTH Admin 1 and OTP Admin 2 via backend temple state
       const selectedSet = new Set(selectedSlideIds);
-      const batch = writeBatch(db);
-
-      // Seed defaults first if gallery collection has not been materialized in Firestore yet
-      if (existingSnap.empty) {
-        DEFAULT_GALLERY_PHOTOS.forEach((def, idx) => {
-          const isSel = selectedSet.has(def.id);
-          const slideOrder = isSel
-            ? selectedSlideIds.indexOf(def.id) + 1
-            : selectedSlideIds.length + uploadedNewPhotos.length + idx + 1;
-          batch.set(doc(db, 'gallery', def.id), {
-            id: def.id,
-            title: clampString(def.title, 120),
-            album: clampString(def.album, 80),
-            caption: clampString(def.caption || '', 400),
-            imageUrl: clampString(def.imageUrl, 600),
-            thumbnailUrl: clampString(def.thumbnailUrl || def.imageUrl, 600),
-            sortOrder: Math.min(100000, Math.max(0, slideOrder)),
-            sourceDevice: clampString(def.sourceDevice || 'Temple Archive', 40),
-            status: 'approved',
-            isSliderFeatured: isSel,
-            uploadedBy: uid,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        });
-      } else {
-        // Update existing gallery docs to reflect featured selection & exact slideshow order
-        let nonFeaturedCursor = selectedSlideIds.length + uploadedNewPhotos.length + 1;
-        existingIds.forEach((docId) => {
-          const isSel = selectedSet.has(docId);
-          const nextOrder = isSel
-            ? selectedSlideIds.indexOf(docId) + 1
-            : nonFeaturedCursor++;
-          const prevDoc = existingMap.get(docId);
-          batch.update(doc(db, 'gallery', docId), {
+      let nonFeaturedCursor = selectedSlideIds.length + uploadedNewPhotos.length + 1;
+      for (const photo of approvedPhotos) {
+        const isSel = selectedSet.has(photo.id);
+        const nextOrder = isSel ? selectedSlideIds.indexOf(photo.id) + 1 : nonFeaturedCursor++;
+        await saveTempleMutation(
+          'upsertGalleryPhoto',
+          photo.id,
+          {
             isSliderFeatured: isSel,
             sortOrder: Math.min(100000, Math.max(0, nextOrder)),
-            status: isSel ? 'approved' : prevDoc?.status || 'approved',
-            updatedAt: serverTimestamp(),
-          });
-        });
-
-        // Materialize any selected default photo that wasn't yet in Firestore
-        selectedSlideIds.forEach((id, idx) => {
-          if (!existingIds.has(id)) {
-            const fallback =
-              approvedPhotos.find((p) => p.id === id) ||
-              DEFAULT_GALLERY_PHOTOS.find((p) => p.id === id);
-            if (fallback) {
-              batch.set(doc(db, 'gallery', fallback.id), {
-                id: fallback.id,
-                title: clampString(fallback.title, 120),
-                album: clampString(fallback.album, 80),
-                caption: clampString(fallback.caption || '', 400),
-                imageUrl: clampString(fallback.imageUrl, 600),
-                thumbnailUrl: clampString(fallback.thumbnailUrl || fallback.imageUrl, 600),
-                sortOrder: idx + 1,
-                sourceDevice: clampString(fallback.sourceDevice || 'Temple Archive', 40),
-                status: 'approved',
-                isSliderFeatured: true,
-                uploadedBy: uid,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          }
-        });
+            status: isSel ? 'approved' : photo.status || 'approved',
+            isUpdateOnly: true,
+          },
+          true
+        );
+      }
+      for (const photo of uploadedNewPhotos) {
+        await saveTempleMutation(
+          'upsertGalleryPhoto',
+          photo.id,
+          photo as unknown as Record<string, unknown>,
+          true
+        );
       }
 
-      // 3. Create newly uploaded photos as approved Hero Slideshow slides
-      uploadedNewPhotos.forEach((photo) => {
-        batch.set(doc(db, 'gallery', photo.id), {
-          ...photo,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      });
-
-      // 4. Also update main heroImageUrl & gallerySlideDuration in website_settings
       const firstSelectedPhoto =
         selectedSlideIds.length > 0
           ? approvedPhotos.find((p) => p.id === selectedSlideIds[0])
@@ -447,27 +492,120 @@ export function HomePage() {
         500
       );
 
-      batch.set(doc(db, 'website_settings', 'main'), {
-        templeName: clampString(websiteSettings.templeName, 120),
-        hindiName: clampString(websiteSettings.hindiName, 120),
-        tagline: clampString(websiteSettings.tagline, 200),
-        location: clampString(websiteSettings.location, 200),
-        welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-        welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-        aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-        darshanHours: clampString(websiteSettings.darshanHours, 200),
-        contactPerson: clampString(websiteSettings.contactPerson, 100),
-        mobile: clampString(websiteSettings.mobile, 30),
-        whatsapp: clampString(websiteSettings.whatsapp, 30),
-        liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-        liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-        heroImageUrl: primaryHeroUrl,
-        aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500),
-        gallerySlideDuration: slideSpeedSec,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation(
+        'updateSettings',
+        'main',
+        { heroImageUrl: primaryHeroUrl, gallerySlideDuration: slideSpeedSec },
+        true
+      );
 
-      await batch.commit();
+      // 3. Also sync Firestore when signed in as Firebase Primary Admin 1
+      if (isFirebaseAdmin) {
+        try {
+          const existingSnap = await getDocs(collection(db, 'gallery'));
+          const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+          const existingMap = new Map(
+            existingSnap.docs.map((d) => [d.id, d.data() as GalleryPhoto])
+          );
+          const batch = writeBatch(db);
+
+          if (existingSnap.empty) {
+            DEFAULT_GALLERY_PHOTOS.forEach((def, idx) => {
+              const isSel = selectedSet.has(def.id);
+              const slideOrder = isSel
+                ? selectedSlideIds.indexOf(def.id) + 1
+                : selectedSlideIds.length + uploadedNewPhotos.length + idx + 1;
+              batch.set(doc(db, 'gallery', def.id), {
+                id: def.id,
+                title: clampString(def.title, 120),
+                album: clampString(def.album, 80),
+                caption: clampString(def.caption || '', 400),
+                imageUrl: clampString(def.imageUrl, 600),
+                thumbnailUrl: clampString(def.thumbnailUrl || def.imageUrl, 600),
+                sortOrder: Math.min(100000, Math.max(0, slideOrder)),
+                sourceDevice: clampString(def.sourceDevice || 'Temple Archive', 40),
+                status: 'approved',
+                isSliderFeatured: isSel,
+                uploadedBy: uid,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            });
+          } else {
+            let cursorFs = selectedSlideIds.length + uploadedNewPhotos.length + 1;
+            existingIds.forEach((docId) => {
+              const isSel = selectedSet.has(docId);
+              const nextOrder = isSel
+                ? selectedSlideIds.indexOf(docId) + 1
+                : cursorFs++;
+              const prevDoc = existingMap.get(docId);
+              batch.update(doc(db, 'gallery', docId), {
+                isSliderFeatured: isSel,
+                sortOrder: Math.min(100000, Math.max(0, nextOrder)),
+                status: isSel ? 'approved' : prevDoc?.status || 'approved',
+                updatedAt: serverTimestamp(),
+              });
+            });
+
+            selectedSlideIds.forEach((id, idx) => {
+              if (!existingIds.has(id)) {
+                const fallback =
+                  approvedPhotos.find((p) => p.id === id) ||
+                  DEFAULT_GALLERY_PHOTOS.find((p) => p.id === id);
+                if (fallback) {
+                  batch.set(doc(db, 'gallery', fallback.id), {
+                    id: fallback.id,
+                    title: clampString(fallback.title, 120),
+                    album: clampString(fallback.album, 80),
+                    caption: clampString(fallback.caption || '', 400),
+                    imageUrl: clampString(fallback.imageUrl, 600),
+                    thumbnailUrl: clampString(fallback.thumbnailUrl || fallback.imageUrl, 600),
+                    sortOrder: idx + 1,
+                    sourceDevice: clampString(fallback.sourceDevice || 'Temple Archive', 40),
+                    status: 'approved',
+                    isSliderFeatured: true,
+                    uploadedBy: uid,
+                    createdAt: serverTimestamp(),
+                    updatedAt: serverTimestamp(),
+                  });
+                }
+              }
+            });
+          }
+
+          uploadedNewPhotos.forEach((photo) => {
+            batch.set(doc(db, 'gallery', photo.id), {
+              ...photo,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          });
+
+          batch.set(doc(db, 'website_settings', 'main'), {
+            templeName: clampString(websiteSettings.templeName, 120),
+            hindiName: clampString(websiteSettings.hindiName, 120),
+            tagline: clampString(websiteSettings.tagline, 200),
+            location: clampString(websiteSettings.location, 200),
+            welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
+            welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
+            aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
+            darshanHours: clampString(websiteSettings.darshanHours, 200),
+            contactPerson: clampString(websiteSettings.contactPerson, 100),
+            mobile: clampString(websiteSettings.mobile, 30),
+            whatsapp: clampString(websiteSettings.whatsapp, 30),
+            liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
+            liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
+            heroImageUrl: primaryHeroUrl,
+            aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500),
+            gallerySlideDuration: slideSpeedSec,
+            updatedAt: serverTimestamp(),
+          });
+
+          await batch.commit();
+        } catch {
+          // Backend persistent overlay already saved slideshow update
+        }
+      }
       setWallpaperUploadPct(100);
       await refreshPublicData();
       setSlideIndex(0);
@@ -493,121 +631,185 @@ export function HomePage() {
     }
   };
 
-  // Quick drop files directly onto Hero banner (adds multi-photo drop into Hero slideshow)
-  const handleHeroFileDirect = async (files: FileList | null) => {
+  // Quick drop files directly onto Hero banner opens Multi-Photo Slideshow Modal with staged previews
+  const handleHeroFileDirect = (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    if (!isAdmin) {
-      openWallpaperSlideshowModal();
-      addStagedWallpaperFiles(files);
-      return;
-    }
-    const file = files[0];
-    const check = validateMediaFile(file, 'image');
-    if (!check.valid) {
-      setLatestError(check.error || 'Invalid image file.');
-      return;
-    }
-    try {
-      const thumbFile = await generateImageThumbnail(file, 480);
-      const uploaded = await uploadMediaWithProgress(file, thumbFile, () => {});
-      const isDefaultSlide = !activeSlide || activeSlide.id === 'hero-default';
-      await replaceWebsiteImage({
-        slotId: isDefaultSlide ? 'setting-heroImageUrl' : `gallery-${activeSlide.id}`,
-        targetType: isDefaultSlide ? 'setting' : 'gallery',
-        targetId: isDefaultSlide ? 'heroImageUrl' : activeSlide.id,
-        label: isDefaultSlide ? 'Home Hero Banner' : `Hero Slide: ${activeSlide.title}`,
-        previousUrlFallback:
-          activeSlide?.imageUrl || websiteSettings.heroImageUrl || HERO_BANNER_IMAGE,
-        newUrl: uploaded.url,
-        thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-      });
-    } catch (err) {
-      setLatestError(err instanceof Error ? err.message : 'Wallpaper upload failed.');
-    }
+    openWallpaperSlideshowModal();
+    void addStagedWallpaperFiles(files);
   };
 
-  // Upload one or more new photos straight into Home Latest Photos + Gallery
-  const handleLatestPhotoUploadFiles = async (files: FileList | null) => {
-    if (!isAdmin || !auth.currentUser || !files || files.length === 0) return;
+  // Stage multiple photos for Home Latest Photos with preview, remove, & duplicate detection
+  const stageLatestPhotoFiles = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setLatestError('');
+    setLatestFeedback('');
+
+    const currentHashes = new Set(stagedLatestRef.current.map((s) => s.fileHash));
+    const currentNames = new Set(
+      stagedLatestRef.current.map((s) => `${s.file.name.toLowerCase()}:${s.file.size}`)
+    );
+
+    const added: typeof stagedLatestFiles = [];
+    const warnings: string[] = [];
+
+    for (const f of Array.from(files).slice(0, 20)) {
+      const check = validateMediaFile(f, 'image');
+      if (!check.valid) {
+        warnings.push(check.error || f.name);
+        continue;
+      }
+      const nameKey = `${f.name.toLowerCase()}:${f.size}`;
+      const hash = await computeFileFingerprint(f);
+      if (currentHashes.has(hash) || currentNames.has(nameKey)) {
+        warnings.push(
+          t(language, `Skipped duplicate in queue: ${f.name}`, `डुप्लीकेट फ़ोटो छोड़ी गई: ${f.name}`)
+        );
+        continue;
+      }
+      if (existingPhotoHashes.has(hash)) {
+        warnings.push(
+          t(
+            language,
+            `Already in Temple Gallery (click "+ Feature" below instead): ${f.name}`,
+            `यह फ़ोटो पहले से गैलरी में मौजूद है: ${f.name}`
+          )
+        );
+        continue;
+      }
+      currentHashes.add(hash);
+      currentNames.add(nameKey);
+      added.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file: f,
+        previewUrl: URL.createObjectURL(f),
+        fileHash: hash,
+        progress: 0,
+        status: 'pending',
+      });
+    }
+
+    if (warnings.length > 0) {
+      setLatestError(warnings.slice(0, 3).join(' '));
+    }
+    if (added.length > 0) {
+      setStagedLatestFiles((prev) => [...prev, ...added]);
+    }
+    if (latestPhotoInputRef.current) latestPhotoInputRef.current.value = '';
+  };
+
+  const removeStagedLatestFile = (id: string) => {
+    if (latestUploading) return;
+    setStagedLatestFiles((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
+  };
+
+  // Upload staged Latest Photos with individual progress bars and publish permanently
+  const handleUploadStagedLatestPhotos = async () => {
+    if (!isAdmin || !activeAdminProfile) return;
+    const targets = stagedLatestFiles.filter((s) => s.status === 'pending' || s.status === 'error');
+    if (targets.length === 0) return;
+
     setLatestError('');
     setLatestFeedback('');
     setLatestUploading(true);
-    setLatestUploadProgress(5);
 
-    const uid = auth.currentUser.uid;
+    const uid = activeAdminProfile.uid;
     const device = detectDeviceSource();
     const minOrder = galleryPhotos.reduce(
       (min, p) => Math.min(min, typeof p.sortOrder === 'number' ? p.sortOrder : 10),
       10
     );
 
-    try {
-      const validFiles: File[] = [];
-      for (const f of Array.from(files).slice(0, 20)) {
-        const check = validateMediaFile(f, 'image');
-        if (check.valid) validFiles.push(f);
-      }
-      if (validFiles.length === 0) {
-        setLatestError(
-          t(
-            language,
-            'Please choose valid image files (JPG, PNG, WEBP, GIF).',
-            'कृपया मान्य फ़ोटो फ़ाइल चुनें (JPG, PNG, WEBP, GIF)।'
-          )
-        );
-        return;
-      }
+    let uploadedCount = 0;
 
-      for (let i = 0; i < validFiles.length; i++) {
-        const file = validFiles[i];
-        const thumbFile = await generateImageThumbnail(file, 480);
-        const uploaded = await uploadMediaWithProgress(file, thumbFile, (pct) =>
-          setLatestUploadProgress(Math.round(((i + pct / 100) / validFiles.length) * 100))
+    try {
+      for (let i = 0; i < targets.length; i++) {
+        const item = targets[i];
+        setStagedLatestFiles((prev) =>
+          prev.map((s) => (s.id === item.id ? { ...s, status: 'uploading', progress: 8 } : s))
         );
-        const photoId = generateRecordId('PHO');
-        const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
-        const newPhoto: GalleryPhoto = {
-          id: photoId,
-          title: clampString(baseTitle || 'Temple Photograph', 120),
-          album: 'Temple Chronicles',
-          caption: 'Published to Latest Photos & Temple Gallery',
-          imageUrl: uploaded.url,
-          thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-          sortOrder: Math.max(0, minOrder - (validFiles.length - i)),
-          fileSize: uploaded.size,
-          mimeType: uploaded.mimeType,
-          sourceDevice: device,
-          status: 'approved',
-          isSliderFeatured: false,
-          uploadedBy: uid,
-        };
-        await setDoc(doc(db, 'gallery', photoId), {
-          ...newPhoto,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+        try {
+          const thumbFile = await generateImageThumbnail(item.file, 480);
+          const uploaded = await uploadMediaWithProgress(item.file, thumbFile, (pct) => {
+            setStagedLatestFiles((prev) =>
+              prev.map((s) => (s.id === item.id ? { ...s, progress: pct } : s))
+            );
+          });
+
+          const photoId = generateRecordId('PHO');
+          const baseTitle = item.file.name
+            .replace(/\.[^/.]+$/, '')
+            .replace(/[_-]+/g, ' ')
+            .slice(0, 80);
+          const newPhoto: GalleryPhoto = {
+            id: photoId,
+            title: clampString(baseTitle || 'Temple Photograph', 120),
+            album: 'Temple Chronicles',
+            caption: 'Published to Latest Photos & Temple Gallery',
+            imageUrl: uploaded.url,
+            thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+            fileHash: uploaded.fileHash || item.fileHash,
+            sortOrder: Math.max(0, minOrder - (targets.length - i)),
+            fileSize: uploaded.size,
+            mimeType: uploaded.mimeType,
+            sourceDevice: device,
+            status: 'approved',
+            isSliderFeatured: false,
+            uploadedBy: uid,
+          };
+          await saveTempleMutation(
+            'upsertGalleryPhoto',
+            photoId,
+            newPhoto as unknown as Record<string, unknown>,
+            true
+          );
+          if (isFirebaseAdmin) {
+            await setDoc(doc(db, 'gallery', photoId), {
+              ...newPhoto,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+
+          setStagedLatestFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'done', progress: 100 } : s))
+          );
+          uploadedCount += 1;
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : 'Upload failed.';
+          setStagedLatestFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'error', error: msg } : s))
+          );
+          throw itemErr;
+        }
       }
 
       await refreshPublicData();
+      setStagedLatestFiles((prev) => {
+        prev.forEach((s) => URL.revokeObjectURL(s.previewUrl));
+        return [];
+      });
       setLatestFeedback(
         t(
           language,
-          `Uploaded ${validFiles.length} photo(s) to Latest Photos & Gallery.`,
-          `${validFiles.length} फ़ोटो सफलतापूर्वक नवीनतम फ़ोटो एवं गैलरी में जोड़ी गईं।`
+          `Uploaded ${uploadedCount} photo(s) permanently to Latest Photos & Gallery.`,
+          `${uploadedCount} फ़ोटो सफलतापूर्वक नवीनतम फ़ोटो एवं गैलरी में सहेजी गईं।`
         )
       );
     } catch (err) {
       setLatestError(err instanceof Error ? err.message : 'Photo upload failed.');
     } finally {
       setLatestUploading(false);
-      setLatestUploadProgress(0);
       if (latestPhotoInputRef.current) latestPhotoInputRef.current.value = '';
     }
   };
 
   // Promote an existing Gallery photo into Latest Photos on Home (via drag & drop or click)
   const handlePromoteGalleryPhoto = async (photoId: string) => {
-    if (!isAdmin || !auth.currentUser) return;
+    if (!isAdmin || !activeAdminProfile) return;
     setLatestError('');
     setLatestFeedback('');
     const target = galleryPhotos.find((p) => p.id === photoId);
@@ -619,23 +821,31 @@ export function HomePage() {
     );
 
     try {
-      const ref = doc(db, 'gallery', photoId);
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, {
-          sortOrder: minOrder - 1,
-          status: 'approved',
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(ref, {
-          ...target,
-          sortOrder: minOrder - 1,
-          status: 'approved',
-          uploadedBy: target.uploadedBy || auth.currentUser.uid,
-          createdAt: target.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      await saveTempleMutation(
+        'upsertGalleryPhoto',
+        photoId,
+        { sortOrder: minOrder - 1, status: 'approved', isUpdateOnly: true },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const ref = doc(db, 'gallery', photoId);
+        const snap = await getDoc(ref).catch(() => null);
+        if (snap && snap.exists()) {
+          await updateDoc(ref, {
+            sortOrder: minOrder - 1,
+            status: 'approved',
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            ...target,
+            sortOrder: minOrder - 1,
+            status: 'approved',
+            uploadedBy: target.uploadedBy || activeAdminProfile.uid,
+            createdAt: target.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       await refreshPublicData();
       setLatestFeedback(
@@ -646,7 +856,7 @@ export function HomePage() {
         )
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `gallery/${photoId}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to promote gallery photo.');
     }
   };
 
@@ -659,20 +869,26 @@ export function HomePage() {
 
     setFestivalSaving(true);
     const id = festivalForm.id ? sanitizeId(festivalForm.id) : generateRecordId('FEST');
+    const festPayload = {
+      id,
+      title: cleanTitle,
+      hindiTitle: clampString(festivalForm.hindiTitle, 140),
+      date: clampString(festivalForm.date, 40),
+      time: clampString(festivalForm.time || '06:00 AM – 09:00 PM', 60),
+      category: clampString(festivalForm.category || 'Temple Utsav', 60),
+      description: clampString(festivalForm.description, 1000),
+      imageUrl: clampString(festivalForm.imageUrl || HERO_BANNER_IMAGE, 500),
+      isFeatured: Boolean(festivalForm.isFeatured),
+    };
     try {
-      await setDoc(doc(db, 'festivals', id), {
-        id,
-        title: cleanTitle,
-        hindiTitle: clampString(festivalForm.hindiTitle, 140),
-        date: clampString(festivalForm.date, 40),
-        time: clampString(festivalForm.time || '06:00 AM – 09:00 PM', 60),
-        category: clampString(festivalForm.category || 'Temple Utsav', 60),
-        description: clampString(festivalForm.description, 1000),
-        imageUrl: clampString(festivalForm.imageUrl || HERO_BANNER_IMAGE, 500),
-        isFeatured: Boolean(festivalForm.isFeatured),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('upsertFestival', id, festPayload, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'festivals', id), {
+          ...festPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       setFestivalForm({
         id: '',
         title: '',
@@ -687,7 +903,7 @@ export function HomePage() {
       setFestivalEditorOpen(false);
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `festivals/${id}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to save festival.');
     } finally {
       setFestivalSaving(false);
     }
@@ -696,11 +912,14 @@ export function HomePage() {
   const handleDeleteFestival = async (id: string) => {
     if (!isAdmin) return;
     try {
-      await deleteDoc(doc(db, 'festivals', id));
+      await saveTempleMutation('deleteFestival', id, {}, true);
+      if (isFirebaseAdmin) {
+        await deleteDoc(doc(db, 'festivals', id)).catch(() => {});
+      }
       setConfirmDeleteFestId(null);
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `festivals/${id}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to delete festival.');
     }
   };
 
@@ -714,17 +933,23 @@ export function HomePage() {
 
     setNotifSaving(true);
     const id = notifForm.id ? sanitizeId(notifForm.id) : generateRecordId('NOTIF');
+    const notifPayload = {
+      id,
+      title: cleanTitle,
+      hindiTitle: clampString(notifForm.hindiTitle, 160),
+      programDate: clampString(notifForm.programDate, 40),
+      message: cleanMessage,
+      isArchived: Boolean(notifForm.isArchived),
+    };
     try {
-      await setDoc(doc(db, 'notifications', id), {
-        id,
-        title: cleanTitle,
-        hindiTitle: clampString(notifForm.hindiTitle, 160),
-        programDate: clampString(notifForm.programDate, 40),
-        message: cleanMessage,
-        isArchived: Boolean(notifForm.isArchived),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('upsertNotification', id, notifPayload, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'notifications', id), {
+          ...notifPayload,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       setNotifForm({
         id: '',
         title: '',
@@ -736,7 +961,7 @@ export function HomePage() {
       setNotifEditorOpen(false);
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `notifications/${id}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to save notification.');
     } finally {
       setNotifSaving(false);
     }
@@ -745,25 +970,36 @@ export function HomePage() {
   const handleToggleNotifArchive = async (n: TempleNotification) => {
     if (!isAdmin) return;
     try {
-      await setDoc(doc(db, 'notifications', n.id), {
-        ...n,
-        isArchived: !n.isArchived,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation(
+        'upsertNotification',
+        n.id,
+        { ...n, isArchived: !n.isArchived },
+        true
+      );
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'notifications', n.id), {
+          ...n,
+          isArchived: !n.isArchived,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${n.id}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to archive notification.');
     }
   };
 
   const handleDeleteNotification = async (id: string) => {
     if (!isAdmin) return;
     try {
-      await deleteDoc(doc(db, 'notifications', id));
+      await saveTempleMutation('deleteNotification', id, {}, true);
+      if (isFirebaseAdmin) {
+        await deleteDoc(doc(db, 'notifications', id)).catch(() => {});
+      }
       setConfirmDeleteNotifId(null);
       await refreshPublicData();
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `notifications/${id}`);
+      setLatestError(err instanceof Error ? err.message : 'Unable to delete notification.');
     }
   };
 
@@ -831,23 +1067,25 @@ export function HomePage() {
 
           <div className="absolute inset-0 bg-gradient-to-t from-[#210509] via-[#2B070D]/70 to-[#2B070D]/30" />
 
-          {/* Multi-Photo Wallpaper & Slideshow Trigger (Top Right) */}
-          <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={openWallpaperSlideshowModal}
-              className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#2B070D]/90 hover:bg-[#E66C14] border border-[#C59B38] text-[#F6DF9B] hover:text-white text-xs font-semibold shadow-lg transition-colors"
-            >
-              <Images className="w-3.5 h-3.5" />
-              <span>
-                {t(
-                  language,
-                  'Upload Wallpaper Photo (Multi / Slideshow)',
-                  'वॉलपेपर फ़ोटो चुनें (एक से अधिक / स्लाइडशो)'
-                )}
-              </span>
-            </button>
-          </div>
+          {/* Multi-Photo Wallpaper & Slideshow Trigger (Admin Only — Top Right) */}
+          {isAdmin && (
+            <div className="absolute top-4 right-4 z-20 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={openWallpaperSlideshowModal}
+                className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#2B070D]/90 hover:bg-[#E66C14] border border-[#C59B38] text-[#F6DF9B] hover:text-white text-xs font-semibold shadow-lg transition-colors"
+              >
+                <Images className="w-3.5 h-3.5" />
+                <span>
+                  {t(
+                    language,
+                    'Upload Wallpaper Photo (Multi / Slideshow)',
+                    'वॉलपेपर फ़ोटो चुनें (एक से अधिक / स्लाइडशो)'
+                  )}
+                </span>
+              </button>
+            </div>
+          )}
 
           <div className="relative z-10 w-full max-w-[1280px] mx-auto px-4 sm:px-6 py-12 lg:py-16">
             <div className="max-w-3xl">
@@ -1020,9 +1258,15 @@ export function HomePage() {
               </p>
               <a
                 href={`tel:${cleanPhone}`}
-                className="font-mono-nums font-semibold text-[#F6DF9B] hover:underline break-all"
+                className="font-mono-nums font-semibold text-[#F6DF9B] hover:underline break-all block"
               >
                 {websiteSettings.mobile}
+              </a>
+              <a
+                href="mailto:maneshsharma934@gmail.com"
+                className="text-xs text-[#E8D5A7] hover:text-[#F6DF9B] hover:underline break-all block mt-0.5"
+              >
+                maneshsharma934@gmail.com
               </a>
             </div>
           </div>
@@ -1091,6 +1335,19 @@ export function HomePage() {
             </Link>
           </div>
 
+          {isAdmin && deityDropError && (
+            <div className="mb-6 bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-4 py-2.5 text-xs font-medium flex items-center justify-between gap-2">
+              <span>{deityDropError}</span>
+              <button
+                type="button"
+                onClick={() => setDeityDropError('')}
+                className="font-bold hover:underline"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-7">
             {deities.map((deity) => {
               const hiDeity = DEITY_HI_MAP[deity.id];
@@ -1114,33 +1371,45 @@ export function HomePage() {
                     if (!isAdmin) return;
                     e.preventDefault();
                     setDragDeityId(null);
-                    const file = e.dataTransfer.files?.[0];
-                    if (file && validateMediaFile(file, 'image').valid) {
-                      const thumbFile = await generateImageThumbnail(file, 480);
-                      const uploaded = await uploadMediaWithProgress(file, thumbFile, () => {});
-                      await replaceWebsiteImage({
-                        slotId: `deity-${deity.id}`,
-                        targetType: 'deity',
-                        targetId: deity.id,
-                        label: primaryName,
-                        previousUrlFallback: deity.imageUrl,
-                        newUrl: uploaded.url,
-                        thumbnailUrl: uploaded.thumbUrl || uploaded.url,
-                      });
-                      return;
-                    }
-                    const gUrl = e.dataTransfer.getData('text/spm-gallery-url');
-                    if (gUrl) {
-                      await replaceWebsiteImage({
-                        slotId: `deity-${deity.id}`,
-                        targetType: 'deity',
-                        targetId: deity.id,
-                        label: primaryName,
-                        previousUrlFallback: deity.imageUrl,
-                        newUrl: gUrl,
-                        thumbnailUrl:
-                          e.dataTransfer.getData('text/spm-gallery-thumb') || gUrl,
-                      });
+                    setDeityDropError('');
+                    try {
+                      const file = e.dataTransfer.files?.[0];
+                      if (file) {
+                        const check = validateMediaFile(file, 'image');
+                        if (!check.valid) {
+                          setDeityDropError(check.error || 'Unsupported image format.');
+                          return;
+                        }
+                        const thumbFile = await generateImageThumbnail(file, 480);
+                        const uploaded = await uploadMediaWithProgress(file, thumbFile, () => {});
+                        await replaceWebsiteImage({
+                          slotId: `deity-${deity.id}`,
+                          targetType: 'deity',
+                          targetId: deity.id,
+                          label: primaryName,
+                          previousUrlFallback: deity.imageUrl,
+                          newUrl: uploaded.url,
+                          thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+                        });
+                        return;
+                      }
+                      const gUrl = e.dataTransfer.getData('text/spm-gallery-url');
+                      if (gUrl) {
+                        await replaceWebsiteImage({
+                          slotId: `deity-${deity.id}`,
+                          targetType: 'deity',
+                          targetId: deity.id,
+                          label: primaryName,
+                          previousUrlFallback: deity.imageUrl,
+                          newUrl: gUrl,
+                          thumbnailUrl:
+                            e.dataTransfer.getData('text/spm-gallery-thumb') || gUrl,
+                        });
+                      }
+                    } catch (err) {
+                      setDeityDropError(
+                        err instanceof Error ? err.message : 'Unable to replace deity photo.'
+                      );
                     }
                   }}
                   className={`bg-white border flex flex-col overflow-hidden transition-all ${
@@ -1290,7 +1559,9 @@ export function HomePage() {
                   type="file"
                   multiple
                   accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
-                  onChange={(e) => handleLatestPhotoUploadFiles(e.target.files)}
+                  onChange={(e) => {
+                    void stageLatestPhotoFiles(e.target.files);
+                  }}
                   className="hidden"
                 />
                 <button
@@ -1300,7 +1571,7 @@ export function HomePage() {
                   className="inline-flex items-center gap-2 px-4 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold disabled:opacity-60"
                 >
                   <FolderOpen className="w-4 h-4" />
-                  <span>{t(language, 'Browse & Upload Photos', 'फ़ोटो चुनें / अपलोड करें')}</span>
+                  <span>{t(language, 'Browse Multiple Photos', 'कई फ़ोटो चुनें')}</span>
                 </button>
               </div>
             </div>
@@ -1328,12 +1599,12 @@ export function HomePage() {
                 e.preventDefault();
                 setLatestDropActive(false);
                 if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                  handleLatestPhotoUploadFiles(e.dataTransfer.files);
+                  void stageLatestPhotoFiles(e.dataTransfer.files);
                   return;
                 }
                 const draggedId = e.dataTransfer.getData('text/spm-gallery-id');
                 if (draggedId) {
-                  handlePromoteGalleryPhoto(draggedId);
+                  void handlePromoteGalleryPhoto(draggedId);
                 }
               }}
               className={`border-2 border-dashed p-5 text-center transition-colors ${
@@ -1344,15 +1615,111 @@ export function HomePage() {
             >
               <Upload className="w-6 h-6 text-[#4A0E17] mx-auto mb-1.5" />
               <p className="text-xs font-semibold text-[#2A0A10]">
-                {latestUploading
-                  ? `${t(language, 'Uploading photo...', 'फ़ोटो अपलोड हो रही है...')} ${latestUploadProgress}%`
-                  : t(
-                      language,
-                      'Drag & Drop image files from PC here — OR drag any Gallery photo below onto this box',
-                      'कंप्यूटर से फ़ोटो यहाँ ड्रैग व ड्रॉप करें — या नीचे की गैलरी फ़ोटो को खींचकर यहाँ छोड़ें'
-                    )}
+                {t(
+                  language,
+                  'Drag & Drop multiple photos here to preview before uploading — OR drag any Gallery photo below onto this box',
+                  'एक साथ कई फ़ोटो यहाँ ड्रैग करके प्रीव्यू देखें — या नीचे की गैलरी फ़ोटो को खींचकर यहाँ छोड़ें'
+                )}
               </p>
             </div>
+
+            {/* Staged Previews + Remove + Individual Progress for Latest Photos */}
+            {stagedLatestFiles.length > 0 && (
+              <div className="border border-[#C59B38]/45 bg-[#FBF7EE] p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-[#4A0E17]">
+                    {t(
+                      language,
+                      `Ready to Upload (${stagedLatestFiles.length} photo(s))`,
+                      `अपलोड हेतु तैयार (${stagedLatestFiles.length} फ़ोटो)`
+                    )}
+                  </span>
+                  <div className="flex items-center gap-2">
+                    {!latestUploading && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stagedLatestRef.current.forEach((s) => URL.revokeObjectURL(s.previewUrl));
+                          setStagedLatestFiles([]);
+                        }}
+                        className="px-3 py-1.5 border border-[#C59B38]/50 bg-white text-[#991B1B] font-semibold"
+                      >
+                        {t(language, 'Clear All', 'सभी हटाएँ')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={latestUploading}
+                      onClick={handleUploadStagedLatestPhotos}
+                      className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white font-semibold disabled:opacity-50"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>
+                        {latestUploading
+                          ? t(language, 'Uploading...', 'अपलोड हो रहा है...')
+                          : t(language, 'Upload & Publish Selected Photos', 'चयनित फ़ोटो अपलोड करें')}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5">
+                  {stagedLatestFiles.map((item) => (
+                    <div
+                      key={item.id}
+                      className="border border-[#C59B38]/40 bg-white overflow-hidden flex flex-col"
+                    >
+                      <div className="relative aspect-[4/3] bg-[#2B070D]">
+                        <img
+                          src={item.previewUrl}
+                          alt={item.file.name}
+                          className="w-full h-full object-cover"
+                        />
+                        {!latestUploading && (
+                          <button
+                            type="button"
+                            onClick={() => removeStagedLatestFile(item.id)}
+                            className="absolute top-1 right-1 p-0.5 bg-[#DC2626] text-white"
+                            aria-label={t(language, 'Remove photo', 'हटाएँ')}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                      <div className="p-1.5 space-y-1">
+                        <p className="text-[10px] font-semibold text-[#2A0A10] truncate">
+                          {item.file.name}
+                        </p>
+                        <div className="w-full h-1.5 bg-[#E5DEC9]">
+                          <div
+                            className={`h-1.5 transition-all ${
+                              item.status === 'error'
+                                ? 'bg-[#DC2626]'
+                                : item.status === 'done'
+                                ? 'bg-[#16A34A]'
+                                : 'bg-[#E66C14]'
+                            }`}
+                            style={{ width: `${item.progress}%` }}
+                          />
+                        </div>
+                        <p className="text-[9px] font-mono-nums text-[#5C3A31] flex justify-between">
+                          <span>{formatFileSize(item.file.size)}</span>
+                          <span>
+                            {item.status === 'done'
+                              ? '100%'
+                              : item.status === 'uploading'
+                              ? `${item.progress}%`
+                              : item.status === 'error'
+                              ? 'Error'
+                              : 'Ready'}
+                          </span>
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Draggable Gallery Strip to Drag onto Website Slots or Click */}
             {approvedPhotos.length > 0 && (
@@ -1381,12 +1748,11 @@ export function HomePage() {
                       title={t(language, `Drag "${g.title}" to drop box, Hero, or any Deity`, `"${g.title}" को ड्रैग करें`)}
                     >
                       <div className="aspect-[4/3] overflow-hidden">
-                        <img
-                          src={g.thumbnailUrl || g.imageUrl}
-                          alt={g.title}
-                          loading="lazy"
-                          referrerPolicy="no-referrer"
-                          className="w-full h-full object-cover"
+                        <DeityArtwork
+                          imageUrl={g.thumbnailUrl || g.imageUrl}
+                          name={g.title}
+                          hindiName={g.title}
+                          className="w-full h-full"
                         />
                       </div>
                       <button
@@ -1411,12 +1777,10 @@ export function HomePage() {
               className="group bg-white border border-[#C59B38]/30 overflow-hidden flex flex-col"
             >
               <Link to="/gallery" className="block aspect-[4/3] overflow-hidden bg-[#2B070D]">
-                <img
-                  src={photo.thumbnailUrl || photo.imageUrl}
-                  alt={photo.title}
-                  loading="lazy"
-                  decoding="async"
-                  referrerPolicy="no-referrer"
+                <DeityArtwork
+                  imageUrl={photo.thumbnailUrl || photo.imageUrl}
+                  name={photo.title}
+                  hindiName={photo.title}
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                 />
               </Link>
@@ -1448,14 +1812,12 @@ export function HomePage() {
                 <div className="flex flex-col sm:flex-row flex-1">
                   <Link
                     to="/videos"
-                    className="sm:w-48 aspect-video sm:aspect-auto bg-[#2B070D] relative shrink-0 block"
+                    className="sm:w-48 aspect-video sm:aspect-auto bg-[#2B070D] relative shrink-0 block overflow-hidden"
                   >
-                    <img
-                      src={vid.thumbnailUrl || EVENING_AARTI_IMAGE}
-                      alt={vid.title}
-                      loading="lazy"
-                      decoding="async"
-                      referrerPolicy="no-referrer"
+                    <DeityArtwork
+                      imageUrl={vid.thumbnailUrl || EVENING_AARTI_IMAGE}
+                      name={vid.title}
+                      hindiName={vid.title}
                       className="w-full h-full object-cover opacity-85"
                     />
                     <div className="absolute inset-0 flex items-center justify-center">
@@ -1785,17 +2147,15 @@ export function HomePage() {
                     <span>{t(language, 'Add Notification', 'सूचना जोड़ें')}</span>
                   </button>
                 )}
-                <Link
-                  to="/admin?tab=notifications"
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold transition-colors"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  <span>
-                    {isAdmin
-                      ? t(language, 'Manage All in Admin', 'एडमिन में प्रबंधन')
-                      : t(language, 'Admin Update', 'एडमिन अपडेट')}
-                  </span>
-                </Link>
+                {isAdmin && (
+                  <Link
+                    to="/admin?tab=notifications"
+                    className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold transition-colors"
+                  >
+                    <Edit3 className="w-3.5 h-3.5" />
+                    <span>{t(language, 'Manage All in Admin', 'एडमिन में प्रबंधन')}</span>
+                  </Link>
+                )}
               </div>
             </div>
 
@@ -2067,6 +2427,15 @@ export function HomePage() {
                 'ऑफ़लाइन पूजा व्यवस्था, मंदिर दर्शन या उत्सव सहयोग के लिए हमारे मंदिर कार्यालय से सीधे संपर्क करें।'
               )}
             </p>
+            <p className="mt-2 text-sm text-[#4A0E17] font-medium">
+              {t(language, 'Email', 'ईमेल')}:{' '}
+              <a
+                href="mailto:maneshsharma934@gmail.com"
+                className="text-[#8C2D19] hover:text-[#E66C14] underline break-all"
+              >
+                maneshsharma934@gmail.com
+              </a>
+            </p>
           </div>
           <div className="flex flex-wrap gap-3 shrink-0">
             <a
@@ -2089,8 +2458,8 @@ export function HomePage() {
           </div>
         </div>
       </section>
-      {/* Multi-Photo Wallpaper & Automatic Slideshow Modal */}
-      {wallpaperModalOpen && (
+      {/* Multi-Photo Wallpaper & Automatic Slideshow Modal (Admin Only) */}
+      {isAdmin && wallpaperModalOpen && (
         <div
           className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto"
           role="dialog"
@@ -2130,7 +2499,7 @@ export function HomePage() {
             </div>
 
             <div className="p-5 sm:p-6 space-y-5">
-              {!isAdmin && <AdminAccessRequestBox compact />}
+              {!isAdmin && <AdminLoginBox compact />}
 
               {wallpaperErr && (
                 <div className="bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-3.5 py-2.5 text-xs font-medium">
@@ -2204,12 +2573,11 @@ export function HomePage() {
                               : 'border-[#C59B38]/25 hover:border-[#C59B38]'
                           }`}
                         >
-                          <img
-                            src={photo.thumbnailUrl || photo.imageUrl}
-                            alt={photo.title}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
+                          <DeityArtwork
+                            imageUrl={photo.thumbnailUrl || photo.imageUrl}
+                            name={photo.title}
+                            hindiName={photo.title}
+                            className="w-full h-full"
                           />
                           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 to-transparent px-2 py-1">
                             <p className="text-[10px] text-[#FBF7EE] truncate">{photo.title}</p>
@@ -2241,7 +2609,7 @@ export function HomePage() {
                 onDrop={(e) => {
                   e.preventDefault();
                   setWallpaperDragOver(false);
-                  addStagedWallpaperFiles(e.dataTransfer.files);
+                  void addStagedWallpaperFiles(e.dataTransfer.files);
                 }}
                 className={`border-2 border-dashed p-4 space-y-3 transition-colors ${
                   wallpaperDragOver
@@ -2254,7 +2622,9 @@ export function HomePage() {
                   type="file"
                   multiple
                   accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
-                  onChange={(e) => addStagedWallpaperFiles(e.target.files)}
+                  onChange={(e) => {
+                    void addStagedWallpaperFiles(e.target.files);
+                  }}
                   className="hidden"
                 />
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2289,28 +2659,58 @@ export function HomePage() {
                 </div>
 
                 {stagedWallpaperFiles.length > 0 && (
-                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2 pt-2 border-t border-[#C59B38]/25">
-                    {stagedWallpaperFiles.map((item, idx) => (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-2.5 pt-2 border-t border-[#C59B38]/25">
+                    {stagedWallpaperFiles.map((item) => (
                       <div
-                        key={`${item.file.name}-${idx}`}
-                        className="relative aspect-[4/3] bg-[#2B070D] border border-[#E66C14] overflow-hidden"
+                        key={item.id}
+                        className="border border-[#E66C14] bg-[#FBF7EE] overflow-hidden flex flex-col"
                       >
-                        <img
-                          src={item.previewUrl}
-                          alt={item.file.name}
-                          className="w-full h-full object-cover"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => removeStagedWallpaperFile(idx)}
-                          className="absolute top-1 right-1 p-0.5 bg-[#DC2626] text-white"
-                          title={t(language, 'Remove', 'हटाएँ')}
-                        >
-                          <X className="w-3 h-3" />
-                        </button>
-                        <span className="absolute bottom-0 inset-x-0 bg-black/75 text-[#F6DF9B] text-[9px] px-1 py-0.5 truncate">
-                          {formatFileSize(item.file.size)}
-                        </span>
+                        <div className="relative aspect-[4/3] bg-[#2B070D]">
+                          <img
+                            src={item.previewUrl}
+                            alt={item.file.name}
+                            className="w-full h-full object-cover"
+                          />
+                          {!wallpaperSaving && (
+                            <button
+                              type="button"
+                              onClick={() => removeStagedWallpaperFile(item.id)}
+                              className="absolute top-1 right-1 p-0.5 bg-[#DC2626] text-white"
+                              title={t(language, 'Remove', 'हटाएँ')}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="p-1.5 space-y-1">
+                          <p className="text-[10px] font-semibold text-[#2A0A10] truncate">
+                            {item.file.name}
+                          </p>
+                          <div className="w-full h-1.5 bg-[#E5DEC9]">
+                            <div
+                              className={`h-1.5 transition-all ${
+                                item.status === 'error'
+                                  ? 'bg-[#DC2626]'
+                                  : item.status === 'done'
+                                  ? 'bg-[#16A34A]'
+                                  : 'bg-[#E66C14]'
+                              }`}
+                              style={{ width: `${item.progress}%` }}
+                            />
+                          </div>
+                          <p className="text-[9px] font-mono-nums text-[#5C3A31] flex justify-between">
+                            <span>{formatFileSize(item.file.size)}</span>
+                            <span>
+                              {item.status === 'done'
+                                ? '100%'
+                                : item.status === 'uploading'
+                                ? `${item.progress}%`
+                                : item.status === 'error'
+                                ? 'Error'
+                                : 'Ready'}
+                            </span>
+                          </p>
+                        </div>
                       </div>
                     ))}
                   </div>

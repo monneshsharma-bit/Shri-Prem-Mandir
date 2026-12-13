@@ -41,20 +41,15 @@ service cloud.firestore {
     }
 
     function isSecondaryAdmin() {
-      return isVerifiedUser() &&
-        exists(/databases/$(database)/documents/admin_emails/$(request.auth.token.email.lower())) &&
-        get(/databases/$(database)/documents/admin_emails/$(request.auth.token.email.lower())).data.role == 'secondary_admin';
+      return isVerifiedUser() && request.auth.token.email.lower() == 'maneshsharma934@gmail.com';
     }
 
     function isSuperAdmin() {
-      return isPrimaryAdmin() ||
-        isSecondaryAdmin() ||
-        (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isPrimaryAdmin() || isSecondaryAdmin();
     }
 
     function isAdmin() {
-      return isSuperAdmin() ||
-        (isVerifiedUser() && exists(/databases/$(database)/documents/admin_emails/$(request.auth.token.email.lower())));
+      return isPrimaryAdmin() || isSecondaryAdmin();
     }
 
     // Validation Blueprints
@@ -137,7 +132,7 @@ service cloud.firestore {
         'status', 'isSliderFeatured', 'uploadedBy', 'createdAt', 'updatedAt'
       ]) && data.keys().hasOnly([
         'id', 'title', 'album', 'caption', 'imageUrl', 'thumbnailUrl',
-        'sortOrder', 'fileSize', 'mimeType', 'sourceDevice',
+        'sortOrder', 'fileSize', 'mimeType', 'fileHash', 'sourceDevice',
         'status', 'isSliderFeatured', 'uploadedBy', 'createdAt', 'updatedAt'
       ]) &&
       isValidId(data.id) && data.id.size() <= 64 &&
@@ -149,6 +144,7 @@ service cloud.firestore {
       (!('sortOrder' in data) || (data.sortOrder is number && data.sortOrder >= 0 && data.sortOrder <= 100000)) &&
       (!('fileSize' in data) || (data.fileSize is number && data.fileSize >= 0 && data.fileSize <= 500000000)) &&
       (!('mimeType' in data) || (data.mimeType is string && data.mimeType.size() <= 80)) &&
+      (!('fileHash' in data) || (data.fileHash is string && data.fileHash.size() <= 80)) &&
       data.sourceDevice is string && data.sourceDevice.size() <= 40 &&
       data.status in ['pending', 'approved', 'rejected'] &&
       data.isSliderFeatured is bool &&
@@ -581,73 +577,15 @@ service cloud.firestore {
     }
 
     match /admins/{adminUid} {
-      allow get: if isVerifiedUser() && (request.auth.uid == adminUid || isSuperAdmin());
-      allow list: if isSuperAdmin();
-      allow create, update: if isSuperAdmin() &&
-        isValidId(adminUid) &&
-        isValidAdminUser(incoming()) &&
-        incoming().uid == adminUid &&
-        incoming().createdAt == request.time;
-      allow delete: if isSuperAdmin() && isValidId(adminUid) && adminUid != request.auth.uid;
+      allow read, write: if false;
     }
 
     match /admin_emails/{emailId} {
-      allow get: if isVerifiedUser() && isValidEmailDocId(emailId) && (
-        request.auth.token.email.lower() == emailId || isSuperAdmin()
-      );
-      allow list: if isSuperAdmin();
-      allow create: if isSuperAdmin() &&
-        isValidEmailDocId(emailId) &&
-        emailId != 'mail2monesh@gmail.com' &&
-        isValidAdminEmailRecord(incoming()) &&
-        incoming().emailKey == emailId &&
-        incoming().email == emailId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isSuperAdmin() &&
-        isValidEmailDocId(emailId) &&
-        emailId != 'mail2monesh@gmail.com' &&
-        isValidAdminEmailRecord(incoming()) &&
-        incoming().emailKey == existing().emailKey &&
-        incoming().email == existing().email &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'role', 'displayName', 'grantedBy', 'updatedAt'
-        ]);
-      allow delete: if isSuperAdmin() &&
-        isValidEmailDocId(emailId) &&
-        emailId != 'mail2monesh@gmail.com' &&
-        emailId != request.auth.token.email.lower();
+      allow read, write: if false;
     }
 
     match /admin_access_requests/{requestId} {
-      allow get: if isValidId(requestId) && (
-        isSuperAdmin() || (isVerifiedUser() && existing().uid == request.auth.uid)
-      );
-      allow list: if isSuperAdmin() || (isVerifiedUser() && existing().uid == request.auth.uid);
-      allow create: if isVerifiedUser() &&
-        isValidId(requestId) &&
-        isValidAdminAccessRequest(incoming()) &&
-        incoming().requestId == requestId &&
-        incoming().uid == request.auth.uid &&
-        incoming().email == request.auth.token.email.lower() &&
-        incoming().status == 'pending' &&
-        incoming().reviewedBy == '' &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
-      allow update: if isSuperAdmin() &&
-        isValidId(requestId) &&
-        isValidAdminAccessRequest(incoming()) &&
-        incoming().requestId == existing().requestId &&
-        incoming().uid == existing().uid &&
-        incoming().email == existing().email &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly([
-          'status', 'reviewedBy', 'updatedAt'
-        ]);
-      allow delete: if isSuperAdmin() && isValidId(requestId);
+      allow read, write: if false;
     }
 
     match /contact_inquiries/{inquiryId} {

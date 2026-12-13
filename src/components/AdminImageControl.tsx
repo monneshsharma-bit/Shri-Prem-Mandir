@@ -6,13 +6,18 @@ import {
   Image as ImageIcon,
   Images,
   RotateCcw,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
+import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
+import { auth, db, isAuthorizedAdminEmail } from '../firebase';
 import { useTemple } from '../context/TempleContext';
-import { AdminAccessRequestBox } from './AdminAccessRequestBox';
-import { ImageTargetType } from '../types';
+import { AdminLoginBox } from './AdminLoginBox';
+import { GalleryPhoto, ImageTargetType } from '../types';
+import { clampString, detectDeviceSource, generateRecordId } from '../utils/templeUtils';
 import {
+  computeFileFingerprint,
   formatFileSize,
   generateImageThumbnail,
   uploadMediaWithProgress,
@@ -32,6 +37,16 @@ interface AdminImageControlProps {
   className?: string;
 }
 
+interface StagedControlFile {
+  id: string;
+  file: File;
+  previewUrl: string;
+  fileHash: string;
+  progress: number;
+  status: 'pending' | 'uploading' | 'done' | 'error';
+  error?: string;
+}
+
 export function AdminImageControl({
   slotId,
   targetType,
@@ -45,23 +60,31 @@ export function AdminImageControl({
   const {
     language,
     isAdmin,
+    activeAdminProfile,
     galleryPhotos,
     imageSlots,
     replaceWebsiteImage,
     restorePreviousWebsiteImage,
+    deleteWebsiteImageSlot,
+    saveTempleMutation,
+    refreshPublicData,
   } = useTemple();
+
+  const [confirmDeleteSlot, setConfirmDeleteSlot] = useState(false);
+  const [deletingSlot, setDeletingSlot] = useState(false);
+
   const [modalOpen, setModalOpen] = useState(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [stagedFiles, setStagedFiles] = useState<StagedControlFile[]>([]);
   const [selectedGalleryUrl, setSelectedGalleryUrl] = useState<string>('');
   const [selectedGalleryThumb, setSelectedGalleryThumb] = useState<string>('');
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const [restoring, setRestoring] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const stagedRef = useRef<StagedControlFile[]>([]);
+  stagedRef.current = stagedFiles;
 
   const slot = imageSlots[slotId];
   const previousUrl = slot?.previousUrl && slot.previousUrl !== currentUrl ? slot.previousUrl : '';
@@ -74,18 +97,16 @@ export function AdminImageControl({
 
   useEffect(() => {
     return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      stagedRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
     };
-  }, [previewUrl]);
+  }, []);
 
   const resetSelection = () => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setSelectedFile(null);
+    stagedRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+    setStagedFiles([]);
     setSelectedGalleryUrl('');
     setSelectedGalleryThumb('');
-    setPreviewUrl(null);
     setErrorMsg('');
-    setProgress(0);
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -96,41 +117,86 @@ export function AdminImageControl({
     setModalOpen(false);
   };
 
-  const acceptPickedFile = (file: File) => {
+  const acceptPickedFiles = async (filesList: FileList | File[]) => {
     setErrorMsg('');
     setSuccessMsg('');
-    const check = validateMediaFile(file, 'image');
-    if (!check.valid) {
-      setErrorMsg(check.error || 'Unsupported image file.');
-      return;
+    const incoming = Array.from(filesList).slice(0, 20);
+    if (incoming.length === 0) return;
+
+    const currentHashes = new Set(stagedRef.current.map((s) => s.fileHash));
+    const currentNames = new Set(
+      stagedRef.current.map((s) => `${s.file.name.toLowerCase()}:${s.file.size}`)
+    );
+
+    const added: StagedControlFile[] = [];
+    const warnings: string[] = [];
+
+    for (const file of incoming) {
+      const check = validateMediaFile(file, 'image');
+      if (!check.valid) {
+        warnings.push(check.error || `${file.name}: unsupported image.`);
+        continue;
+      }
+
+      const nameKey = `${file.name.toLowerCase()}:${file.size}`;
+      const hash = await computeFileFingerprint(file);
+
+      if (currentHashes.has(hash) || currentNames.has(nameKey)) {
+        warnings.push(
+          t(language, `Skipped duplicate in queue: ${file.name}`, `डुप्लीकेट फ़ोटो छोड़ी गई: ${file.name}`)
+        );
+        continue;
+      }
+
+      currentHashes.add(hash);
+      currentNames.add(nameKey);
+      added.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        fileHash: hash,
+        progress: 0,
+        status: 'pending',
+      });
     }
 
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setSelectedGalleryUrl('');
-    setSelectedGalleryThumb('');
-    setSelectedFile(file);
-    setPreviewUrl(URL.createObjectURL(file));
+    if (warnings.length > 0) {
+      setErrorMsg(warnings.slice(0, 3).join(' '));
+    }
+
+    if (added.length > 0) {
+      setSelectedGalleryUrl('');
+      setSelectedGalleryThumb('');
+      setStagedFiles((prev) => [...prev, ...added]);
+    }
+  };
+
+  const handleRemoveStaged = (id: string) => {
+    if (uploading) return;
+    setStagedFiles((prev) => {
+      const target = prev.find((item) => item.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((item) => item.id !== id);
+    });
   };
 
   const handleFilePicked = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    acceptPickedFile(file);
+    if (e.target.files && e.target.files.length > 0) {
+      acceptPickedFiles(e.target.files);
+    }
+    if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
   const handleDropFile = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
-    const file = e.dataTransfer.files?.[0];
-    if (file) {
-      acceptPickedFile(file);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      acceptPickedFiles(e.dataTransfer.files);
       return;
     }
     const draggedGalleryUrl = e.dataTransfer.getData('text/spm-gallery-url');
     if (draggedGalleryUrl) {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-      setSelectedFile(null);
-      setPreviewUrl(null);
+      resetSelection();
       setSelectedGalleryUrl(draggedGalleryUrl);
       setSelectedGalleryThumb(
         e.dataTransfer.getData('text/spm-gallery-thumb') || draggedGalleryUrl
@@ -141,65 +207,158 @@ export function AdminImageControl({
   };
 
   const handleGalleryPick = (imageUrl: string, thumbUrl?: string) => {
-    if (previewUrl) URL.revokeObjectURL(previewUrl);
-    setSelectedFile(null);
-    setPreviewUrl(null);
+    resetSelection();
     setSelectedGalleryUrl(imageUrl);
     setSelectedGalleryThumb(thumbUrl || imageUrl);
-    setErrorMsg('');
     setSuccessMsg('');
   };
 
-  const activePreviewSrc = previewUrl || selectedGalleryUrl || null;
-  const canSave = isAdmin && Boolean(selectedFile || selectedGalleryUrl);
+  const primaryPreviewSrc = stagedFiles[0]?.previewUrl || selectedGalleryUrl || null;
+  const canSave = isAdmin && Boolean(stagedFiles.length > 0 || selectedGalleryUrl);
 
   const handleSaveUpdate = async () => {
-    if (!isAdmin) {
+    if (!isAdmin || !activeAdminProfile) {
       setErrorMsg(
         t(
           language,
-          'Please sign in with the authorized Admin Google account first to save changes.',
-          'बदलाव सहेजने के लिए पहले अधिकृत एडमिन गूगल खाते से साइन इन करें।'
+          'Please sign in with an authorized Mandir Admin account first.',
+          'बदलाव सहेजने के लिए पहले अधिकृत मंदिर एडमिन खाते से साइन इन करें।'
         )
       );
       return;
     }
-    if (!selectedFile && !selectedGalleryUrl) return;
+    if (stagedFiles.length === 0 && !selectedGalleryUrl) return;
+
     setUploading(true);
     setErrorMsg('');
-    setProgress(5);
+    setSuccessMsg('');
 
     try {
-      let finalUrl = selectedGalleryUrl;
-      let finalThumbUrl = selectedGalleryThumb || selectedGalleryUrl;
+      if (selectedGalleryUrl && stagedFiles.length === 0) {
+        await replaceWebsiteImage({
+          slotId,
+          targetType,
+          targetId,
+          label,
+          previousUrlFallback: currentUrl,
+          newUrl: selectedGalleryUrl,
+          thumbnailUrl: selectedGalleryThumb || selectedGalleryUrl,
+        });
 
-      if (selectedFile) {
-        const thumbFile = await generateImageThumbnail(selectedFile, 480);
-        const uploaded = await uploadMediaWithProgress(fileToUpload(selectedFile), thumbFile, (pct) =>
-          setProgress(pct)
+        resetSelection();
+        setSuccessMsg(
+          t(language, 'Image replaced and saved permanently.', 'छवि सफलतापूर्वक बदलकर सहेजी गई।')
         );
-        finalUrl = uploaded.url;
-        finalThumbUrl = uploaded.thumbUrl || uploaded.url;
+        window.setTimeout(() => {
+          setSuccessMsg('');
+          setModalOpen(false);
+        }, 900);
+        return;
       }
 
-      await replaceWebsiteImage({
-        slotId,
-        targetType,
-        targetId,
-        label,
-        previousUrlFallback: currentUrl,
-        newUrl: finalUrl,
-        thumbnailUrl: finalThumbUrl,
-      });
+      const uid = activeAdminProfile.uid;
+      const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
+      const device = detectDeviceSource();
+      let firstUploadedUrl = '';
+      let firstThumbUrl = '';
+      let extraGalleryCount = 0;
+
+      for (let i = 0; i < stagedFiles.length; i++) {
+        const item = stagedFiles[i];
+        setStagedFiles((prev) =>
+          prev.map((s) => (s.id === item.id ? { ...s, status: 'uploading', progress: 8 } : s))
+        );
+
+        try {
+          const thumbFile = await generateImageThumbnail(item.file, 480);
+          const uploaded = await uploadMediaWithProgress(item.file, thumbFile, (pct) => {
+            setStagedFiles((prev) =>
+              prev.map((s) => (s.id === item.id ? { ...s, progress: pct } : s))
+            );
+          });
+
+          setStagedFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'done', progress: 100 } : s))
+          );
+
+          if (i === 0) {
+            firstUploadedUrl = uploaded.url;
+            firstThumbUrl = uploaded.thumbUrl || uploaded.url;
+          } else {
+            const recordId = generateRecordId('PHO');
+            const baseTitle = item.file.name
+              .replace(/\.[^/.]+$/, '')
+              .replace(/[_-]+/g, ' ')
+              .slice(0, 80);
+            const photoDoc: GalleryPhoto = {
+              id: recordId,
+              title: clampString(baseTitle || label, 120),
+              album: 'Temple Chronicles',
+              caption: label,
+              imageUrl: uploaded.url,
+              thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+              fileHash: uploaded.fileHash || item.fileHash,
+              fileSize: uploaded.size,
+              mimeType: uploaded.mimeType,
+              sourceDevice: device,
+              status: 'approved',
+              isSliderFeatured: targetId === 'heroImageUrl' || slotId.startsWith('gallery-'),
+              uploadedBy: uid,
+            };
+            await saveTempleMutation(
+              'upsertGalleryPhoto',
+              recordId,
+              photoDoc as unknown as Record<string, unknown>,
+              true
+            );
+            if (isFirebaseAdmin) {
+              await setDoc(doc(db, 'gallery', recordId), {
+                ...photoDoc,
+                createdAt: serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+            extraGalleryCount += 1;
+          }
+        } catch (itemErr) {
+          const msg = itemErr instanceof Error ? itemErr.message : 'Upload failed.';
+          setStagedFiles((prev) =>
+            prev.map((s) => (s.id === item.id ? { ...s, status: 'error', error: msg } : s))
+          );
+          throw itemErr;
+        }
+      }
+
+      if (firstUploadedUrl) {
+        await replaceWebsiteImage({
+          slotId,
+          targetType,
+          targetId,
+          label,
+          previousUrlFallback: currentUrl,
+          newUrl: firstUploadedUrl,
+          thumbnailUrl: firstThumbUrl || firstUploadedUrl,
+        });
+      }
+
+      if (extraGalleryCount > 0) {
+        await refreshPublicData();
+      }
 
       resetSelection();
       setSuccessMsg(
-        t(language, 'Image replaced and saved successfully.', 'छवि सफलतापूर्वक बदलकर सहेजी गई।')
+        extraGalleryCount > 0
+          ? t(
+              language,
+              `Image replaced and ${extraGalleryCount} additional photo(s) published to Temple Gallery.`,
+              `मुख्य छवि बदली गई और ${extraGalleryCount} अतिरिक्त फ़ोटो गैलरी में जोड़ी गईं।`
+            )
+          : t(language, 'Image replaced and saved permanently.', 'छवि सफलतापूर्वक बदलकर सहेजी गई।')
       );
       window.setTimeout(() => {
         setSuccessMsg('');
         setModalOpen(false);
-      }, 900);
+      }, 1000);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -232,13 +391,37 @@ export function AdminImageControl({
         }, 800);
       }
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Unable to restore previous image.'
-      );
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to restore previous image.');
     } finally {
       setRestoring(false);
     }
   };
+
+  const handleDeleteSlotOverride = async () => {
+    if (!isAdmin) return;
+    setDeletingSlot(true);
+    setErrorMsg('');
+    setSuccessMsg('');
+    try {
+      await deleteWebsiteImageSlot(slotId);
+      setConfirmDeleteSlot(false);
+      setSuccessMsg(
+        t(language, 'Slot custom photo removed.', 'कस्टम फ़ोटो स्लॉट हटाया गया।')
+      );
+      if (modalOpen) {
+        window.setTimeout(() => {
+          setSuccessMsg('');
+          setModalOpen(false);
+        }, 800);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to delete photo slot.');
+    } finally {
+      setDeletingSlot(false);
+    }
+  };
+
+  if (!isAdmin) return null;
 
   return (
     <>
@@ -253,10 +436,10 @@ export function AdminImageControl({
           }`}
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span>{buttonLabel || t(language, 'Upload / Change Photo', 'फ़ोटो अपलोड / बदलें')}</span>
+          <span>{buttonLabel || t(language, 'Browse / Change Photo', 'फ़ोटो अपलोड / बदलें')}</span>
         </button>
 
-        {isAdmin && previousUrl && (
+        {previousUrl && (
           <button
             type="button"
             disabled={restoring}
@@ -273,6 +456,28 @@ export function AdminImageControl({
                 : t(language, 'Restore Previous', 'पिछली छवि')}
             </span>
           </button>
+        )}
+
+        {slot?.currentUrl && (
+          confirmDeleteSlot ? (
+            <button
+              type="button"
+              disabled={deletingSlot}
+              onClick={handleDeleteSlotOverride}
+              className="px-2 py-1 bg-[#DC2626] text-white text-[11px] font-semibold"
+            >
+              {deletingSlot ? t(language, 'Deleting...', 'हटा...') : t(language, 'Confirm', 'हटाएँ')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteSlot(true)}
+              className="p-1.5 border border-[#DC2626]/50 bg-[#4A0E17] hover:bg-[#DC2626] text-[#F6DF9B] hover:text-white transition-colors"
+              title={t(language, 'Remove Uploaded Photo Slot', 'अपलोड फ़ोटो हटाएँ')}
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )
         )}
 
         <span className="ml-auto text-[10px] text-[#E8D5A7]/80 truncate max-w-[160px]">
@@ -311,8 +516,7 @@ export function AdminImageControl({
             </div>
 
             <div className="p-5 sm:p-6 space-y-5">
-              {/* Strict Two-Admin & Permission Request Box when not authorized */}
-              {!isAdmin && <AdminAccessRequestBox compact />}
+              {!isAdmin && <AdminLoginBox compact />}
 
               {errorMsg && (
                 <div className="bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-3.5 py-2.5 text-xs font-medium">
@@ -343,7 +547,7 @@ export function AdminImageControl({
                   </div>
                 </div>
 
-                {/* Selected Preview & Drag-and-Drop Zone */}
+                {/* Multi-Photo Drag-and-Drop & Preview Zone */}
                 <div
                   onDragOver={(e) => {
                     e.preventDefault();
@@ -359,16 +563,16 @@ export function AdminImageControl({
                     <p className="text-xs font-bold uppercase tracking-wider text-[#8C2D19] flex items-center gap-1.5">
                       <Upload className="w-3.5 h-3.5 text-[#E66C14]" />
                       <span>
-                        {t(language, 'Upload / Preview New Photo', 'नई फ़ोटो अपलोड / पूर्वावलोकन')}
+                        {t(language, 'Upload / Preview New Photos', 'नई फ़ोटो अपलोड / पूर्वावलोकन')}
                       </span>
                     </p>
                     <div
-                      onClick={() => fileInputRef.current?.click()}
-                      className="aspect-[4/3] mt-2 bg-[#F3EAD8] overflow-hidden border border-dashed border-[#C59B38] flex items-center justify-center cursor-pointer hover:bg-[#ece1c9] transition-colors"
+                      onClick={() => !uploading && fileInputRef.current?.click()}
+                      className="aspect-[4/3] mt-2 bg-[#F3EAD8] overflow-hidden border border-dashed border-[#C59B38] flex items-center justify-center cursor-pointer hover:bg-[#ece1c9] transition-colors relative"
                     >
-                      {activePreviewSrc ? (
+                      {primaryPreviewSrc ? (
                         <img
-                          src={activePreviewSrc}
+                          src={primaryPreviewSrc}
                           alt="Selected preview"
                           className="w-full h-full object-contain bg-[#2B070D]"
                         />
@@ -378,17 +582,18 @@ export function AdminImageControl({
                           <p className="font-semibold text-[#4A0E17]">
                             {t(
                               language,
-                              'Click to Browse from PC/Mobile, Drag & Drop photo here, or choose from Temple Gallery below.',
-                              'कंप्यूटर/मोबाइल से चुनने के लिए क्लिक करें, यहाँ ड्रैग करें, या नीचे गैलरी से चुनें।'
+                              'Click to Browse (Multiple Photos), Drag & Drop JPG/PNG/WEBP here, or choose from Temple Gallery below.',
+                              'कंप्यूटर/मोबाइल से एक या अधिक फ़ोटो चुनें, यहाँ ड्रैग करें, या नीचे गैलरी से चुनें।'
                             )}
                           </p>
                         </div>
                       )}
                     </div>
                   </div>
-                  {selectedFile ? (
+                  {stagedFiles.length > 0 ? (
                     <p className="text-[11px] text-[#4B2A23] font-mono-nums truncate pt-1">
-                      {selectedFile.name} ({formatFileSize(selectedFile.size)})
+                      {stagedFiles.length} {t(language, 'photo(s) ready', 'फ़ोटो तैयार')} ·{' '}
+                      {stagedFiles[0].file.name} ({formatFileSize(stagedFiles[0].file.size)})
                     </p>
                   ) : selectedGalleryUrl ? (
                     <p className="text-[11px] text-[#15803D] font-semibold truncate pt-1">
@@ -398,25 +603,93 @@ export function AdminImageControl({
                 </div>
               </div>
 
-              {uploading && selectedFile && (
-                <div className="space-y-1">
-                  <div className="w-full h-2.5 bg-[#E5DEC9]">
-                    <div
-                      className="h-2.5 bg-[#E66C14] transition-all"
-                      style={{ width: `${progress}%` }}
-                    />
+              {/* Staged Multi-Photo Queue Previews + Remove + Individual Progress */}
+              {stagedFiles.length > 0 && (
+                <div className="bg-white border border-[#C59B38]/40 p-3 space-y-2.5">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-bold text-[#4A0E17]">
+                      {t(
+                        language,
+                        `Selected Photos Queue (${stagedFiles.length}) — First photo replaces this slot; extras publish to Gallery`,
+                        `चयनित फ़ोटो कतार (${stagedFiles.length}) — प्रथम फ़ोटो यहाँ लगेगी और अतिरिक्त गैलरी में जुड़ेंगी`
+                      )}
+                    </span>
+                    {!uploading && (
+                      <button
+                        type="button"
+                        onClick={resetSelection}
+                        className="text-[11px] text-[#991B1B] font-semibold hover:underline"
+                      >
+                        {t(language, 'Clear All', 'सभी हटाएँ')}
+                      </button>
+                    )}
                   </div>
-                  <p className="text-xs font-mono-nums text-[#4A0E17]">
-                    {t(language, 'Uploading to persistent storage...', 'सर्वर पर अपलोड हो रहा है...')}{' '}
-                    {progress}%
-                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 max-h-52 overflow-y-auto pr-1">
+                    {stagedFiles.map((item, idx) => (
+                      <div
+                        key={item.id}
+                        className="border border-[#C59B38]/45 bg-[#FBF7EE] overflow-hidden flex flex-col"
+                      >
+                        <div className="relative aspect-[4/3] bg-[#2B070D]">
+                          <img
+                            src={item.previewUrl}
+                            alt={item.file.name}
+                            className="w-full h-full object-cover"
+                          />
+                          <span className="absolute top-1 left-1 px-1.5 py-0.5 bg-[#2B070D]/85 text-[#F6DF9B] text-[9px] font-semibold">
+                            {idx === 0 ? t(language, 'Main', 'मुख्य') : `+${idx + 1}`}
+                          </span>
+                          {!uploading && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveStaged(item.id)}
+                              className="absolute top-1 right-1 p-0.5 bg-[#DC2626] text-white"
+                              aria-label={t(language, 'Remove photo', 'फ़ोटो हटाएँ')}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        <div className="p-1.5 space-y-1">
+                          <p className="text-[10px] font-semibold text-[#2A0A10] truncate">
+                            {item.file.name}
+                          </p>
+                          <div className="w-full h-1.5 bg-[#E5DEC9]">
+                            <div
+                              className={`h-1.5 transition-all ${
+                                item.status === 'error'
+                                  ? 'bg-[#DC2626]'
+                                  : item.status === 'done'
+                                  ? 'bg-[#16A34A]'
+                                  : 'bg-[#E66C14]'
+                              }`}
+                              style={{ width: `${item.progress}%` }}
+                            />
+                          </div>
+                          <p className="text-[9px] font-mono-nums text-[#5C3A31] flex justify-between">
+                            <span>{formatFileSize(item.file.size)}</span>
+                            <span>
+                              {item.status === 'done'
+                                ? '100%'
+                                : item.status === 'uploading'
+                                ? `${item.progress}%`
+                                : item.status === 'error'
+                                ? 'Failed'
+                                : 'Ready'}
+                            </span>
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
-              {/* Primary File Picker & Action Buttons */}
+              {/* Multi-File Input & Action Buttons */}
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept="image/jpeg,image/jpg,image/png,image/webp,image/gif"
                 onChange={handleFilePicked}
                 className="hidden"
@@ -431,9 +704,9 @@ export function AdminImageControl({
                 >
                   <FolderOpen className="w-4 h-4" />
                   <span>
-                    {selectedFile
-                      ? t(language, 'Change File', 'फ़ाइल बदलें')
-                      : t(language, 'Browse Photo (PC / Mobile)', 'फ़ोटो चुनें (PC / मोबाइल)')}
+                    {stagedFiles.length > 0
+                      ? t(language, 'Add More Photos', 'और फ़ोटो जोड़ें')
+                      : t(language, 'Browse Photos (PC / Mobile)', 'फ़ोटो चुनें (PC / मोबाइल)')}
                   </span>
                 </button>
 
@@ -446,7 +719,7 @@ export function AdminImageControl({
                   <Check className="w-4 h-4" />
                   <span>
                     {uploading
-                      ? t(language, 'Saving...', 'सहेजा जा रहा है...')
+                      ? t(language, 'Uploading & Saving...', 'अपलोड व सहेजा जा रहा है...')
                       : t(language, 'Save / Update Photo', 'सहेजें / अपडेट करें')}
                   </span>
                 </button>
@@ -501,12 +774,11 @@ export function AdminImageControl({
                           }`}
                           title={g.title}
                         >
-                          <img
-                            src={g.thumbnailUrl || g.imageUrl}
-                            alt={g.title}
-                            loading="lazy"
-                            referrerPolicy="no-referrer"
-                            className="w-full h-full object-cover"
+                          <DeityArtwork
+                            imageUrl={g.thumbnailUrl || g.imageUrl}
+                            name={g.title}
+                            hindiName={g.title}
+                            className="w-full h-full"
                           />
                           {isPicked && (
                             <span className="absolute top-1 right-1 w-4 h-4 bg-[#E66C14] text-white flex items-center justify-center">
@@ -563,8 +835,4 @@ export function AdminImageControl({
       )}
     </>
   );
-}
-
-function fileToUpload(file: File): File {
-  return file;
 }

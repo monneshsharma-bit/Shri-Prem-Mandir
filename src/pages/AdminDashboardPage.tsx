@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   collection,
   deleteDoc,
@@ -16,36 +16,29 @@ import {
 import {
   Archive,
   Bell,
-  Check,
   Database,
   Edit3,
   FolderOpen,
-  Lock,
   LogOut,
   Plus,
   RotateCcw,
-  ShieldCheck,
   Trash2,
-  UserCheck,
-  Users,
-  XCircle,
+  UserCog,
 } from 'lucide-react';
 import {
+  auth,
   db,
   handleFirestoreError,
+  isAuthorizedAdminEmail,
   OperationType,
-  PRIMARY_ADMIN_EMAIL,
-  signOutUser,
 } from '../firebase';
 import { useTemple } from '../context/TempleContext';
-import { AdminAccessRequestBox } from '../components/AdminAccessRequestBox';
+import { AdminLoginBox } from '../components/AdminLoginBox';
 import { AdminBatchMediaManager } from '../components/AdminBatchMediaManager';
 import { AdminImageControl } from '../components/AdminImageControl';
 import { EVENING_AARTI_IMAGE, HERO_BANNER_IMAGE } from '../data/templeDefaults';
 import {
   AartiItem,
-  AdminAccessRequest,
-  AdminEmailRecord,
   BookingStatus,
   DeityProfile,
   DonationRecord,
@@ -72,7 +65,6 @@ type AdminTab =
   | 'aarti'
   | 'festivals'
   | 'notifications'
-  | 'permissions'
   | 'settings';
 
 const getFutureDate = (daysAhead: number) =>
@@ -90,10 +82,8 @@ export function AdminDashboardPage() {
   const {
     language,
     authReady,
-    user,
+    activeAdminProfile,
     isAdmin,
-    adminRole,
-    isSuperAdmin,
     websiteSettings,
     deities,
     aartiList,
@@ -103,9 +93,13 @@ export function AdminDashboardPage() {
     notifications,
     imageSlots,
     visitorSummary,
+    saveTempleMutation,
+    logoutAll,
     refreshPublicData,
     seedInitialTempleContent,
   } = useTemple();
+
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
 
   const [searchParams, setSearchParams] = useSearchParams();
   const initialTabParam = searchParams.get('tab') as AdminTab | null;
@@ -117,7 +111,6 @@ export function AdminDashboardPage() {
     'aarti',
     'festivals',
     'notifications',
-    'permissions',
     'settings',
   ];
   const [activeTab, setActiveTab] = useState<AdminTab>(
@@ -126,10 +119,6 @@ export function AdminDashboardPage() {
   const [bookings, setBookings] = useState<PoojaBooking[]>([]);
   const [donations, setDonations] = useState<DonationRecord[]>([]);
   const [inquiries, setInquiries] = useState<ContactInquiryRow[]>([]);
-  const [accessRequests, setAccessRequests] = useState<AdminAccessRequest[]>([]);
-  const [authorizedEmails, setAuthorizedEmails] = useState<AdminEmailRecord[]>([]);
-  const [secondaryAdminInput, setSecondaryAdminInput] = useState('');
-  const [savingAccessAction, setSavingAccessAction] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState('');
   const [errorMessage, setErrorMessage] = useState('');
   const [seeding, setSeeding] = useState(false);
@@ -140,16 +129,6 @@ export function AdminDashboardPage() {
       setActiveTab(paramTab);
     }
   }, [searchParams]);
-
-  // Approved Uploaders land directly on Media tab instead of Super-Admin tabs
-  useEffect(() => {
-    if (isAdmin && !isSuperAdmin) {
-      const uploaderTabs: AdminTab[] = ['media', 'deities', 'aarti', 'festivals', 'notifications'];
-      if (!uploaderTabs.includes(activeTab)) {
-        setActiveTab('media');
-      }
-    }
-  }, [activeTab, isAdmin, isSuperAdmin]);
 
   // Media & Aarti Upload Refs
   const [aartiVideoUploading, setAartiVideoUploading] = useState(false);
@@ -209,39 +188,28 @@ export function AdminDashboardPage() {
   }, [visitorSummary.baseCount]);
 
   const loadAdminRecords = useCallback(async () => {
-    if (!isAdmin || !isSuperAdmin) return;
+    if (!isAdmin || !isFirebaseAdmin) return;
     try {
-      const [bookSnap, donSnap, inqSnap, reqSnap, emailSnap] = await Promise.all([
+      const [bookSnap, donSnap, inqSnap] = await Promise.all([
         getDocs(query(collection(db, 'bookings'), orderBy('createdAt', 'desc'), limit(100))),
         getDocs(query(collection(db, 'donations'), orderBy('createdAt', 'desc'), limit(100))),
         getDocs(
           query(collection(db, 'contact_inquiries'), orderBy('createdAt', 'desc'), limit(50))
         ),
-        getDocs(
-          query(collection(db, 'admin_access_requests'), orderBy('createdAt', 'desc'), limit(50))
-        ),
-        getDocs(query(collection(db, 'admin_emails'), limit(100))),
       ]);
       setBookings(bookSnap.docs.map((d) => d.data() as PoojaBooking));
       setDonations(donSnap.docs.map((d) => d.data() as DonationRecord));
       setInquiries(inqSnap.docs.map((d) => d.data() as ContactInquiryRow));
-
-      const reqList = reqSnap.docs.map((d) => d.data() as AdminAccessRequest);
-      const emailList = emailSnap.docs.map((d) => d.data() as AdminEmailRecord);
-      setAccessRequests(reqList);
-      setAuthorizedEmails(emailList);
-      const currentSecond = emailList.find((item) => item.role === 'secondary_admin');
-      setSecondaryAdminInput(currentSecond?.email || '');
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, 'admin_records');
+      console.warn('Admin records fetch note:', err);
     }
-  }, [isAdmin, isSuperAdmin]);
+  }, [isAdmin, isFirebaseAdmin]);
 
   useEffect(() => {
-    if (authReady && isAdmin) {
+    if (authReady && isAdmin && isFirebaseAdmin) {
       loadAdminRecords();
     }
-  }, [authReady, isAdmin, loadAdminRecords]);
+  }, [authReady, isAdmin, isFirebaseAdmin, loadAdminRecords]);
 
   const notify = (msg: string) => {
     setErrorMessage('');
@@ -255,130 +223,6 @@ export function AdminDashboardPage() {
   ): Promise<{ url: string; kind: 'image' | 'video' }> => {
     const res = await uploadMediaWithProgress(file, null, onProgress);
     return { url: res.url, kind: res.kind };
-  };
-
-  const handleSetSecondaryAdmin = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!isSuperAdmin || !user?.email) return;
-    const targetEmail = secondaryAdminInput.trim().toLowerCase();
-    if (!/^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$/.test(targetEmail)) {
-      setErrorMessage('Please enter a valid 2nd Admin Gmail address.');
-      return;
-    }
-    if (targetEmail === PRIMARY_ADMIN_EMAIL.toLowerCase()) {
-      setErrorMessage(`${PRIMARY_ADMIN_EMAIL} is already Primary Admin #1.`);
-      return;
-    }
-
-    setSavingAccessAction('secondary');
-    try {
-      const existingSecondary = authorizedEmails.filter(
-        (rec) => rec.role === 'secondary_admin' && rec.emailKey !== targetEmail
-      );
-      for (const oldRec of existingSecondary) {
-        await deleteDoc(doc(db, 'admin_emails', oldRec.emailKey));
-      }
-
-      const existingSnap = await getDoc(doc(db, 'admin_emails', targetEmail));
-      const createdAtVal = existingSnap.exists()
-        ? existingSnap.data()?.createdAt || serverTimestamp()
-        : serverTimestamp();
-
-      await setDoc(doc(db, 'admin_emails', targetEmail), {
-        emailKey: targetEmail,
-        email: targetEmail,
-        role: 'secondary_admin',
-        displayName: 'Secondary Mandir Admin',
-        grantedBy: user.email.toLowerCase(),
-        createdAt: createdAtVal,
-        updatedAt: serverTimestamp(),
-      });
-
-      await loadAdminRecords();
-      notify(`Secondary Admin #2 set to ${targetEmail}.`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to save 2nd Admin.');
-    } finally {
-      setSavingAccessAction(null);
-    }
-  };
-
-  const handleReviewAccessRequest = async (
-    reqItem: AdminAccessRequest,
-    decision: 'approved_uploader' | 'approved_admin' | 'rejected'
-  ) => {
-    if (!isSuperAdmin || !user?.email) return;
-    const emailLower = reqItem.email.trim().toLowerCase();
-    setSavingAccessAction(reqItem.requestId);
-    try {
-      if (decision === 'rejected') {
-        await updateDoc(doc(db, 'admin_access_requests', reqItem.requestId), {
-          status: 'rejected',
-          reviewedBy: user.email.toLowerCase(),
-          updatedAt: serverTimestamp(),
-        });
-        if (emailLower !== PRIMARY_ADMIN_EMAIL.toLowerCase()) {
-          await deleteDoc(doc(db, 'admin_emails', emailLower)).catch(() => {});
-        }
-        notify(`Declined / revoked access for ${emailLower}.`);
-      } else {
-        const targetRole = decision === 'approved_admin' ? 'secondary_admin' : 'media_uploader';
-        if (targetRole === 'secondary_admin') {
-          const prevSecond = authorizedEmails.filter(
-            (rec) => rec.role === 'secondary_admin' && rec.emailKey !== emailLower
-          );
-          for (const oldRec of prevSecond) {
-            await deleteDoc(doc(db, 'admin_emails', oldRec.emailKey));
-          }
-        }
-
-        const existingSnap = await getDoc(doc(db, 'admin_emails', emailLower));
-        const createdAtVal = existingSnap.exists()
-          ? existingSnap.data()?.createdAt || serverTimestamp()
-          : serverTimestamp();
-
-        await setDoc(doc(db, 'admin_emails', emailLower), {
-          emailKey: emailLower,
-          email: emailLower,
-          role: targetRole,
-          displayName: clampString(reqItem.displayName || 'Authorized User', 100),
-          grantedBy: user.email.toLowerCase(),
-          createdAt: createdAtVal,
-          updatedAt: serverTimestamp(),
-        });
-
-        await updateDoc(doc(db, 'admin_access_requests', reqItem.requestId), {
-          status: 'approved',
-          reviewedBy: user.email.toLowerCase(),
-          updatedAt: serverTimestamp(),
-        });
-        notify(
-          targetRole === 'secondary_admin'
-            ? `Promoted ${emailLower} to 2nd Mandir Admin.`
-            : `Approved photo & video upload access for ${emailLower}.`
-        );
-      }
-      await loadAdminRecords();
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to process access request.');
-    } finally {
-      setSavingAccessAction(null);
-    }
-  };
-
-  const handleRevokeEmailAccess = async (emailKey: string) => {
-    if (!isSuperAdmin) return;
-    if (emailKey.toLowerCase() === PRIMARY_ADMIN_EMAIL.toLowerCase()) return;
-    setSavingAccessAction(emailKey);
-    try {
-      await deleteDoc(doc(db, 'admin_emails', emailKey));
-      await loadAdminRecords();
-      notify(`Revoked access for ${emailKey}.`);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to revoke access.');
-    } finally {
-      setSavingAccessAction(null);
-    }
   };
 
   const handleUpdateBookingStatus = async (bookingId: string, status: BookingStatus) => {
@@ -414,44 +258,56 @@ export function AdminDashboardPage() {
   const handleSaveDeity = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingDeity) return;
+    const deityPayload = {
+      id: editingDeity.id,
+      name: clampString(editingDeity.name, 120),
+      hindiName: clampString(editingDeity.hindiName, 120),
+      title: clampString(editingDeity.title, 140),
+      description: clampString(editingDeity.description, 1200),
+      mantra: clampString(editingDeity.mantra, 300),
+      aartiTiming: clampString(editingDeity.aartiTiming, 120),
+      specialDay: clampString(editingDeity.specialDay, 80),
+      imageUrl: clampString(editingDeity.imageUrl, 500),
+      order: Number(editingDeity.order) || 1,
+    };
     try {
-      await setDoc(doc(db, 'deities', editingDeity.id), {
-        id: editingDeity.id,
-        name: clampString(editingDeity.name, 120),
-        hindiName: clampString(editingDeity.hindiName, 120),
-        title: clampString(editingDeity.title, 140),
-        description: clampString(editingDeity.description, 1200),
-        mantra: clampString(editingDeity.mantra, 300),
-        aartiTiming: clampString(editingDeity.aartiTiming, 120),
-        specialDay: clampString(editingDeity.specialDay, 80),
-        imageUrl: clampString(editingDeity.imageUrl, 500),
-        order: Number(editingDeity.order) || 1,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('upsertDeity', editingDeity.id, deityPayload, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'deities', editingDeity.id), {
+          ...deityPayload,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
       setEditingDeity(null);
       notify(`Saved deity profile for ${editingDeity.name}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `deities/${editingDeity.id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save deity profile.');
     }
   };
 
   const handleSaveAarti = async (e: React.FormEvent) => {
     e.preventDefault();
     const id = aartiForm.id || sanitizeId(aartiForm.name, 'aarti');
+    const aartiPayload = {
+      ...aartiForm,
+      id,
+      name: clampString(aartiForm.name, 120),
+      hindiName: clampString(aartiForm.hindiName, 120),
+      timing: clampString(aartiForm.timing, 80),
+      description: clampString(aartiForm.description, 600),
+      youtubeUrl: clampString(aartiForm.youtubeUrl, 500),
+      recordedVideoUrl: clampString(aartiForm.recordedVideoUrl, 500),
+      order: Number(aartiForm.order) || 1,
+    };
     try {
-      await setDoc(doc(db, 'aarti', id), {
-        ...aartiForm,
-        id,
-        name: clampString(aartiForm.name, 120),
-        hindiName: clampString(aartiForm.hindiName, 120),
-        timing: clampString(aartiForm.timing, 80),
-        description: clampString(aartiForm.description, 600),
-        youtubeUrl: clampString(aartiForm.youtubeUrl, 500),
-        recordedVideoUrl: clampString(aartiForm.recordedVideoUrl, 500),
-        order: Number(aartiForm.order) || 1,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('upsertAarti', id, aartiPayload, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'aarti', id), {
+          ...aartiPayload,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
       setAartiForm({
         id: '',
@@ -468,11 +324,15 @@ export function AdminDashboardPage() {
       });
       notify('Aarti schedule updated.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `aarti/${id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save Aarti schedule.');
     }
   };
 
   const handleDeleteAarti = async (id: string) => {
+    if (!isFirebaseAdmin) {
+      setErrorMessage('Deleting core Aarti slots requires Primary Admin Firebase login.');
+      return;
+    }
     try {
       await deleteDoc(doc(db, 'aarti', id));
       await refreshPublicData();
@@ -485,20 +345,26 @@ export function AdminDashboardPage() {
   const handleSaveFestival = async (e: React.FormEvent) => {
     e.preventDefault();
     const id = festivalForm.id || sanitizeId(festivalForm.title, 'fest');
+    const festPayload = {
+      id,
+      title: clampString(festivalForm.title, 140),
+      hindiTitle: clampString(festivalForm.hindiTitle, 140),
+      date: clampString(festivalForm.date, 40),
+      time: clampString(festivalForm.time, 60),
+      category: clampString(festivalForm.category, 60),
+      description: clampString(festivalForm.description, 1000),
+      imageUrl: clampString(festivalForm.imageUrl, 500),
+      isFeatured: Boolean(festivalForm.isFeatured),
+    };
     try {
-      await setDoc(doc(db, 'festivals', id), {
-        ...festivalForm,
-        id,
-        title: clampString(festivalForm.title, 140),
-        hindiTitle: clampString(festivalForm.hindiTitle, 140),
-        date: clampString(festivalForm.date, 40),
-        time: clampString(festivalForm.time, 60),
-        category: clampString(festivalForm.category, 60),
-        description: clampString(festivalForm.description, 1000),
-        imageUrl: clampString(festivalForm.imageUrl, 500),
-        createdAt: festivalForm.createdAt || serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('upsertFestival', id, festPayload, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'festivals', id), {
+          ...festPayload,
+          createdAt: festivalForm.createdAt || serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
       setFestivalForm({
         id: '',
@@ -513,17 +379,20 @@ export function AdminDashboardPage() {
       });
       notify('Festival calendar updated.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `festivals/${id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save festival entry.');
     }
   };
 
   const handleDeleteFestival = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'festivals', id));
+      await saveTempleMutation('deleteFestival', id, {}, true);
+      if (isFirebaseAdmin) {
+        await deleteDoc(doc(db, 'festivals', id)).catch(() => {});
+      }
       await refreshPublicData();
       notify('Festival entry removed.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `festivals/${id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to remove festival entry.');
     }
   };
 
@@ -537,28 +406,36 @@ export function AdminDashboardPage() {
     const isArchived = Boolean(notificationForm.isArchived);
 
     try {
-      const ref = doc(db, 'notifications', id);
-      const existingSnap = await getDoc(ref);
-      if (existingSnap.exists()) {
-        await updateDoc(ref, {
-          title,
-          hindiTitle,
-          programDate,
-          message,
-          isArchived,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(ref, {
-          id,
-          title,
-          hindiTitle,
-          programDate,
-          message,
-          isArchived,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      await saveTempleMutation(
+        'upsertNotification',
+        id,
+        { id, title, hindiTitle, programDate, message, isArchived },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const ref = doc(db, 'notifications', id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            title,
+            hindiTitle,
+            programDate,
+            message,
+            isArchived,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            id,
+            title,
+            hindiTitle,
+            programDate,
+            message,
+            isArchived,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       await refreshPublicData();
       setNotificationForm({
@@ -571,90 +448,108 @@ export function AdminDashboardPage() {
       });
       notify('Temple notification saved.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `notifications/${id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save notification.');
     }
   };
 
   const handleToggleArchiveNotification = async (notif: TempleNotification) => {
     try {
-      const ref = doc(db, 'notifications', notif.id);
-      const existingSnap = await getDoc(ref);
-      if (existingSnap.exists()) {
-        await updateDoc(ref, {
-          isArchived: !notif.isArchived,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(ref, {
-          id: notif.id,
-          title: clampString(notif.title, 140),
-          hindiTitle: clampString(notif.hindiTitle || '', 140),
-          programDate: clampString(notif.programDate, 40),
-          message: clampString(notif.message, 600),
-          isArchived: !notif.isArchived,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      await saveTempleMutation(
+        'upsertNotification',
+        notif.id,
+        { ...notif, isArchived: !notif.isArchived },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const ref = doc(db, 'notifications', notif.id);
+        const existingSnap = await getDoc(ref).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          await updateDoc(ref, {
+            isArchived: !notif.isArchived,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            id: notif.id,
+            title: clampString(notif.title, 140),
+            hindiTitle: clampString(notif.hindiTitle || '', 140),
+            programDate: clampString(notif.programDate, 40),
+            message: clampString(notif.message, 600),
+            isArchived: !notif.isArchived,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       await refreshPublicData();
       notify(notif.isArchived ? 'Notification restored to active.' : 'Moved notification to old archive.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${notif.id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to archive notification.');
     }
   };
 
   const handleDeleteNotification = async (id: string) => {
     try {
-      await deleteDoc(doc(db, 'notifications', id));
+      await saveTempleMutation('deleteNotification', id, {}, true);
+      if (isFirebaseAdmin) {
+        await deleteDoc(doc(db, 'notifications', id)).catch(() => {});
+      }
       await refreshPublicData();
       notify('Notification deleted.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, `notifications/${id}`);
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to delete notification.');
     }
   };
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
+    const settingsPayload = {
+      templeName: clampString(settingsForm.templeName, 120),
+      hindiName: clampString(settingsForm.hindiName, 120),
+      tagline: clampString(settingsForm.tagline, 200),
+      location: clampString(settingsForm.location, 200),
+      welcomeTitle: clampString(settingsForm.welcomeTitle, 180),
+      welcomeMessage: clampString(settingsForm.welcomeMessage, 2000),
+      aboutHistory: clampString(settingsForm.aboutHistory, 4000),
+      darshanHours: clampString(settingsForm.darshanHours, 200),
+      contactPerson: clampString(settingsForm.contactPerson, 100),
+      mobile: clampString(settingsForm.mobile, 30),
+      whatsapp: clampString(settingsForm.whatsapp, 30),
+      liveDarshanYoutubeUrl: clampString(settingsForm.liveDarshanYoutubeUrl, 500),
+      liveDarshanActive: Boolean(settingsForm.liveDarshanActive),
+      heroImageUrl: clampString(settingsForm.heroImageUrl, 500),
+      aartiBannerUrl: clampString(settingsForm.aartiBannerUrl, 500),
+      gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
+    };
     try {
-      await setDoc(doc(db, 'website_settings', 'main'), {
-        templeName: clampString(settingsForm.templeName, 120),
-        hindiName: clampString(settingsForm.hindiName, 120),
-        tagline: clampString(settingsForm.tagline, 200),
-        location: clampString(settingsForm.location, 200),
-        welcomeTitle: clampString(settingsForm.welcomeTitle, 180),
-        welcomeMessage: clampString(settingsForm.welcomeMessage, 2000),
-        aboutHistory: clampString(settingsForm.aboutHistory, 4000),
-        darshanHours: clampString(settingsForm.darshanHours, 200),
-        contactPerson: clampString(settingsForm.contactPerson, 100),
-        mobile: clampString(settingsForm.mobile, 30),
-        whatsapp: clampString(settingsForm.whatsapp, 30),
-        liveDarshanYoutubeUrl: clampString(settingsForm.liveDarshanYoutubeUrl, 500),
-        liveDarshanActive: Boolean(settingsForm.liveDarshanActive),
-        heroImageUrl: clampString(settingsForm.heroImageUrl, 500),
-        aartiBannerUrl: clampString(settingsForm.aartiBannerUrl, 500),
-        gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('updateSettings', 'main', settingsPayload, true);
 
-      const parsedBase = Number(visitorBaseInput);
-      await setDoc(
-        doc(db, 'visitors', 'summary'),
-        {
-          baseCount: Number.isFinite(parsedBase) ? Math.max(0, parsedBase) : 10828,
-          uniqueVisitors: visitorSummary.uniqueVisitors,
-          dailyDate: visitorSummary.dailyDate,
-          dailyCount: visitorSummary.dailyCount,
-          monthlyKey: visitorSummary.monthlyKey,
-          monthlyCount: visitorSummary.monthlyCount,
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'website_settings', 'main'), {
+          ...settingsPayload,
           updatedAt: serverTimestamp(),
-        },
-        { merge: true }
-      );
+        }).catch(() => {});
+
+        const parsedBase = Number(visitorBaseInput);
+        await setDoc(
+          doc(db, 'visitors', 'summary'),
+          {
+            baseCount: Number.isFinite(parsedBase) ? Math.max(0, parsedBase) : 10828,
+            uniqueVisitors: visitorSummary.uniqueVisitors,
+            dailyDate: visitorSummary.dailyDate,
+            dailyCount: visitorSummary.dailyCount,
+            monthlyKey: visitorSummary.monthlyKey,
+            monthlyCount: visitorSummary.monthlyCount,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        ).catch(() => {});
+      }
 
       await refreshPublicData();
       notify('Website content and visitor counter settings saved.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'website_settings/main');
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to save website settings.');
     }
   };
 
@@ -667,26 +562,10 @@ export function AdminDashboardPage() {
     );
   }
 
-  if (!user || !isAdmin) {
+  if (!isAdmin || !activeAdminProfile) {
     return (
-      <div className="max-w-2xl mx-auto px-4 py-14 space-y-6">
-        <div className="text-center space-y-2">
-          <div className="w-12 h-12 mx-auto bg-[#3B0A12] text-[#F6DF9B] flex items-center justify-center">
-            {user ? <ShieldCheck className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
-          </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-bold text-[#2A0A10]">
-            {t(language, 'Temple Admin & Media Portal', 'मंदिर एडमिन एवं मीडिया पोर्टल')}
-          </h1>
-          <p className="text-xs sm:text-sm text-[#4B2A23]">
-            {t(
-              language,
-              'Restricted to 2 Authorized Mandir Admins and explicitly approved uploaders.',
-              'केवल 2 अधिकृत मंदिर एडमिन और एडमिन द्वारा अनुमोदित उपयोगकर्ताओं के लिए सुरक्षित लॉगिन।'
-            )}
-          </p>
-        </div>
-
-        <AdminAccessRequestBox />
+      <div className="max-w-lg mx-auto px-4 py-14">
+        <AdminLoginBox />
       </div>
     );
   }
@@ -694,7 +573,6 @@ export function AdminDashboardPage() {
   // Computed Admin KPIs
   const totalVisitors = visitorSummary.baseCount + visitorSummary.uniqueVisitors;
   const pendingBookings = bookings.filter((b) => b.status === 'pending').length;
-  const pendingAccessCount = accessRequests.filter((r) => r.status === 'pending').length;
   const verifiedDonations = donations.filter((d) => d.paymentStatus === 'verified');
   const totalVerifiedDonationINR = verifiedDonations.reduce((acc, d) => acc + d.amount, 0);
 
@@ -704,53 +582,61 @@ export function AdminDashboardPage() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 border-b border-[#C59B38]/35 pb-6">
         <div>
           <p className="text-xs uppercase tracking-widest text-[#8C2D19] font-semibold">
-            {adminRole === 'primary_admin'
-              ? t(language, 'Primary Mandir Admin (#1)', 'मुख्य मंदिर एडमिन (#1)')
-              : adminRole === 'secondary_admin'
-              ? t(language, 'Secondary Mandir Admin (#2)', 'द्वितीय मंदिर एडमिन (#2)')
-              : t(language, 'Approved Photo & Video Uploader', 'अनुमोदित फ़ोटो व वीडियो अपलोडर')}
+            {t(language, 'Authorized Temple Administrator', 'अधिकृत मंदिर एडमिन')}
           </p>
           <h1 className="font-display text-3xl font-bold text-[#2A0A10] mt-1">
             {t(language, 'Shri Prem Mandir Admin Dashboard', 'श्री प्रेम मंदिर एडमिन डैशबोर्ड')}
           </h1>
           <p className="text-xs text-[#5C3A31] mt-1">
-            {t(language, 'Signed in as', 'लॉगिन खाता')}: {user.email}
+            {t(language, 'Signed in as', 'लॉगिन खाता')}: {activeAdminProfile.email}
+            {activeAdminProfile.authMethod === 'mobile_otp' && activeAdminProfile.mobile
+              ? ` (${activeAdminProfile.mobile})`
+              : ''}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            disabled={seeding}
-            onClick={async () => {
-              setSeeding(true);
-              try {
-                await seedInitialTempleContent();
-                notify(
-                  t(
-                    language,
-                    'Default temple content synced to Firestore database.',
-                    'मंदिर की प्रारंभिक सामग्री डेटाबेस में सिंक हो गई।'
-                  )
-                );
-              } catch (err) {
-                setErrorMessage(err instanceof Error ? err.message : 'Seed failed.');
-              } finally {
-                setSeeding(false);
-              }
-            }}
-            className="inline-flex items-center gap-2 px-4 py-2 border border-[#C59B38] bg-[#F3EAD8] text-[#4A0E17] text-xs font-semibold hover:bg-[#e9dcc4]"
+          {isFirebaseAdmin && (
+            <button
+              type="button"
+              disabled={seeding}
+              onClick={async () => {
+                setSeeding(true);
+                try {
+                  await seedInitialTempleContent();
+                  notify(
+                    t(
+                      language,
+                      'Default temple content synced to Firestore database.',
+                      'मंदिर की प्रारंभिक सामग्री डेटाबेस में सिंक हो गई।'
+                    )
+                  );
+                } catch (err) {
+                  setErrorMessage(err instanceof Error ? err.message : 'Seed failed.');
+                } finally {
+                  setSeeding(false);
+                }
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 border border-[#C59B38] bg-[#F3EAD8] text-[#4A0E17] text-xs font-semibold hover:bg-[#e9dcc4]"
+            >
+              <Database className="w-3.5 h-3.5" />
+              <span>
+                {seeding
+                  ? t(language, 'Syncing...', 'सिंक हो रहा है...')
+                  : t(language, 'Sync Default Content to DB', 'प्रारंभिक सामग्री डेटाबेस में सिंक करें')}
+              </span>
+            </button>
+          )}
+          <Link
+            to="/account"
+            className="inline-flex items-center gap-1.5 px-4 py-2 border border-[#4A0E17] bg-white text-[#4A0E17] text-xs font-semibold hover:bg-[#F3EAD8]"
           >
-            <Database className="w-3.5 h-3.5" />
-            <span>
-              {seeding
-                ? t(language, 'Syncing...', 'सिंक हो रहा है...')
-                : t(language, 'Sync Default Content to DB', 'प्रारंभिक सामग्री डेटाबेस में सिंक करें')}
-            </span>
-          </button>
+            <UserCog className="w-3.5 h-3.5" />
+            <span>{t(language, 'Account Settings', 'खाता सेटिंग्स')}</span>
+          </Link>
           <button
             type="button"
-            onClick={() => signOutUser()}
+            onClick={() => logoutAll()}
             className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#4A0E17] text-[#FBF7EE] text-xs font-semibold hover:bg-[#611420]"
           >
             <LogOut className="w-3.5 h-3.5" />
@@ -809,35 +695,16 @@ export function AdminDashboardPage() {
       {/* Navigation Tabs */}
       <div className="flex flex-wrap gap-1 p-1 bg-[#F3EAD8] border border-[#C59B38]/35">
         {(
-          isSuperAdmin
-            ? ([
-                { id: 'bookings', label: t(language, 'Pooja Bookings', 'पूजा बुकिंग') },
-                { id: 'donations', label: t(language, 'Donations', 'दान रिकॉर्ड') },
-                { id: 'media', label: t(language, 'Photos & Videos', 'फ़ोटो एवं वीडियो') },
-                { id: 'deities', label: t(language, 'Deities (9)', 'देवी-देवता (9)') },
-                { id: 'aarti', label: t(language, 'Aarti & Live', 'आरती एवं लाइव') },
-                { id: 'festivals', label: t(language, 'Festivals', 'पर्व एवं उत्सव') },
-                { id: 'notifications', label: t(language, 'Notifications', 'सूचना पट्ट') },
-                {
-                  id: 'permissions',
-                  label:
-                    pendingAccessCount > 0
-                      ? t(
-                          language,
-                          `Admins & Permissions (${pendingAccessCount})`,
-                          `एडमिन व अनुमति (${pendingAccessCount})`
-                        )
-                      : t(language, 'Admins & Permissions', 'एडमिन व अनुमति'),
-                },
-                { id: 'settings', label: t(language, 'Website Content', 'वेबसाइट सामग्री') },
-              ] as { id: AdminTab; label: string }[])
-            : ([
-                { id: 'media', label: t(language, 'Photos & Videos', 'फ़ोटो एवं वीडियो') },
-                { id: 'deities', label: t(language, 'Deities (9)', 'देवी-देवता (9)') },
-                { id: 'aarti', label: t(language, 'Aarti & Live', 'आरती एवं लाइव') },
-                { id: 'festivals', label: t(language, 'Festivals', 'पर्व एवं उत्सव') },
-                { id: 'notifications', label: t(language, 'Notifications', 'सूचना पट्ट') },
-              ] as { id: AdminTab; label: string }[])
+          [
+            { id: 'bookings', label: t(language, 'Pooja Bookings', 'पूजा बुकिंग') },
+            { id: 'donations', label: t(language, 'Donations', 'दान रिकॉर्ड') },
+            { id: 'media', label: t(language, 'Photos & Videos', 'फ़ोटो एवं वीडियो') },
+            { id: 'deities', label: t(language, 'Deities (9)', 'देवी-देवता (9)') },
+            { id: 'aarti', label: t(language, 'Aarti & Live', 'आरती एवं लाइव') },
+            { id: 'festivals', label: t(language, 'Festivals', 'पर्व एवं उत्सव') },
+            { id: 'notifications', label: t(language, 'Notifications', 'सूचना पट्ट') },
+            { id: 'settings', label: t(language, 'Website Content', 'वेबसाइट सामग्री') },
+          ] as { id: AdminTab; label: string }[]
         ).map((tab) => (
           <button
             key={tab.id}
@@ -1703,245 +1570,6 @@ export function AdminDashboardPage() {
         </div>
       )}
 
-      {/* TAB: PARTICULAR TWO ADMINS & USER PERMISSION REQUESTS */}
-      {activeTab === 'permissions' && isSuperAdmin && (
-        <div className="space-y-6">
-          {/* 1. Designated Two Admin Gmail Accounts */}
-          <section className="bg-white border border-[#C59B38]/45 p-6 space-y-4">
-            <div className="flex items-start gap-3">
-              <div className="w-10 h-10 bg-[#3B0A12] text-[#F6DF9B] flex items-center justify-center shrink-0">
-                <Users className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="font-display text-xl font-bold text-[#2A0A10]">
-                  {t(
-                    language,
-                    'Two Authorized Mandir Admin Gmail Accounts',
-                    'दो अधिकृत मंदिर एडमिन जीमेल खाते'
-                  )}
-                </h2>
-                <p className="text-xs text-[#5C3A31] mt-0.5">
-                  {t(
-                    language,
-                    'Only these two Admin Gmail accounts have full administrative control. Other Gmail users cannot log in unless approved below.',
-                    'केवल ये दो एडमिन जीमेल खाते पूर्ण नियंत्रण रखते हैं। अन्य कोई भी जीमेल बिना आपकी अनुमति के लॉगिन या अपलोड नहीं कर सकता।'
-                  )}
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <div className="bg-[#FBF7EE] border border-[#C59B38]/40 p-4 space-y-1">
-                <p className="text-[11px] uppercase tracking-wider font-bold text-[#8C2D19]">
-                  {t(language, 'Admin #1 (Primary · Locked)', 'एडमिन #1 (मुख्य · स्थायी)')}
-                </p>
-                <p className="font-mono-nums text-sm font-bold text-[#2A0A10]">
-                  {PRIMARY_ADMIN_EMAIL}
-                </p>
-                <p className="text-xs text-[#5C3A31]">
-                  {t(language, 'Full admin + media + permission control', 'पूर्ण एडमिन, मीडिया व अनुमति नियंत्रण')}
-                </p>
-              </div>
-
-              <form
-                onSubmit={handleSetSecondaryAdmin}
-                className="bg-[#FBF7EE] border border-[#C59B38]/40 p-4 space-y-2.5"
-              >
-                <label className="block text-[11px] uppercase tracking-wider font-bold text-[#4A0E17]">
-                  {t(language, 'Admin #2 (Secondary Admin Gmail ID)', 'एडमिन #2 (दूसरा एडमिन जीमेल खाता)')}
-                </label>
-                <div className="flex flex-wrap gap-2">
-                  <input
-                    type="email"
-                    required
-                    value={secondaryAdminInput}
-                    onChange={(e) => setSecondaryAdminInput(e.target.value)}
-                    placeholder="second.admin@gmail.com"
-                    className="flex-1 min-w-[180px] px-3 py-2 border border-[#C59B38]/50 bg-white text-xs"
-                  />
-                  <button
-                    type="submit"
-                    disabled={savingAccessAction === 'secondary'}
-                    className="px-4 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold disabled:opacity-50"
-                  >
-                    {savingAccessAction === 'secondary'
-                      ? t(language, 'Saving...', 'सहेजा जा रहा है...')
-                      : t(language, 'Save Admin #2', 'एडमिन #2 सहेजें')}
-                  </button>
-                </div>
-                <p className="text-[11px] text-[#6E493E]">
-                  {t(
-                    language,
-                    'Setting a new Gmail here replaces the previous Admin #2 slot automatically.',
-                    'यहाँ नया जीमेल सहेजने पर पिछला एडमिन #2 स्वतः बदल जाएगा।'
-                  )}
-                </p>
-              </form>
-            </div>
-          </section>
-
-          {/* 2. Incoming User Permission Requests Inbox */}
-          <section className="bg-white border border-[#C59B38]/45 p-6 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h2 className="font-display text-xl font-bold text-[#2A0A10]">
-                  {t(
-                    language,
-                    `User Permission Requests (${accessRequests.length})`,
-                    `यूज़र अनुमति अनुरोध इनबॉक्स (${accessRequests.length})`
-                  )}
-                </h2>
-                <p className="text-xs text-[#5C3A31] mt-0.5">
-                  {t(
-                    language,
-                    'Requests submitted via the User Permission Box inside Sign-In. Approve to grant photo/video upload & remove access.',
-                    'साइन-इन के अंदर यूज़र परमिशन बॉक्स से आए अनुरोध। स्वीकृत करने पर वे फ़ोटो/वीडियो अपलोड व हटा सकते हैं।'
-                  )}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => loadAdminRecords()}
-                className="px-3 py-1.5 border border-[#C59B38]/50 bg-[#FBF7EE] text-xs font-semibold text-[#4A0E17] hover:bg-[#F3EAD8]"
-              >
-                {t(language, 'Refresh Inbox', 'रिफ्रेश करें')}
-              </button>
-            </div>
-
-            {accessRequests.length === 0 ? (
-              <p className="text-sm text-[#5C3A31]">
-                {t(
-                  language,
-                  'No permission requests received yet.',
-                  'अभी तक कोई अनुमति अनुरोध प्राप्त नहीं हुआ है।'
-                )}
-              </p>
-            ) : (
-              <div className="space-y-3">
-                {accessRequests.map((reqItem) => (
-                  <div
-                    key={reqItem.requestId}
-                    className="border border-[#C59B38]/35 bg-[#FBF7EE] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
-                  >
-                    <div className="space-y-1">
-                      <div className="flex flex-wrap items-center gap-2 text-xs">
-                        <span className="font-bold text-[#2A0A10] text-sm">
-                          {reqItem.displayName}
-                        </span>
-                        <span className="font-mono-nums px-2 py-0.5 bg-white border border-[#C59B38]/40 text-[#4A0E17]">
-                          {reqItem.email}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 font-semibold uppercase text-[10px] ${
-                            reqItem.status === 'approved'
-                              ? 'bg-[#DCFCE7] text-[#14532D]'
-                              : reqItem.status === 'rejected'
-                              ? 'bg-[#FEE2E2] text-[#991B1B]'
-                              : 'bg-[#FEF3C7] text-[#78350F]'
-                          }`}
-                        >
-                          {reqItem.status}
-                        </span>
-                      </div>
-                      <p className="text-xs text-[#4B2A23]">&ldquo;{reqItem.message}&rdquo;</p>
-                      <p className="text-[11px] text-[#6E493E]">
-                        {t(language, 'Requested:', 'अनुरोधित अनुमति:')}{' '}
-                        {reqItem.requestedRole === 'admin'
-                          ? t(language, 'Admin Access', 'एडमिन एक्सेस')
-                          : t(language, 'Upload & Remove Photos/Videos', 'फ़ोटो व वीडियो अपलोड/हटाने की अनुमति')}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        disabled={savingAccessAction === reqItem.requestId}
-                        onClick={() => handleReviewAccessRequest(reqItem, 'approved_uploader')}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#16A34A] hover:bg-[#15803D] text-white text-xs font-semibold disabled:opacity-50"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>{t(language, 'Approve Upload Access', 'अपलोड अनुमति दें')}</span>
-                      </button>
-
-                      {reqItem.requestedRole === 'admin' && (
-                        <button
-                          type="button"
-                          disabled={savingAccessAction === reqItem.requestId}
-                          onClick={() => handleReviewAccessRequest(reqItem, 'approved_admin')}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#4A0E17] hover:bg-[#611420] text-[#F6DF9B] text-xs font-semibold disabled:opacity-50"
-                        >
-                          <UserCheck className="w-3.5 h-3.5" />
-                          <span>{t(language, 'Set as Admin #2', 'एडमिन #2 बनाएँ')}</span>
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        disabled={savingAccessAction === reqItem.requestId}
-                        onClick={() => handleReviewAccessRequest(reqItem, 'rejected')}
-                        className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#DC2626] text-[#991B1B] hover:bg-[#FEE2E2] text-xs font-semibold disabled:opacity-50"
-                      >
-                        <XCircle className="w-3.5 h-3.5" />
-                        <span>{t(language, 'Reject / Revoke', 'अस्वीकार / हटाएँ')}</span>
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* 3. Active Authorized Gmail List */}
-          <section className="bg-white border border-[#C59B38]/45 p-6 space-y-3">
-            <h3 className="font-display text-lg font-bold text-[#2A0A10]">
-              {t(
-                language,
-                `Currently Authorized Additional Gmail Accounts (${authorizedEmails.length})`,
-                `वर्तमान अनुमोदित अतिरिक्त जीमेल खाते (${authorizedEmails.length})`
-              )}
-            </h3>
-            {authorizedEmails.length === 0 ? (
-              <p className="text-xs text-[#5C3A31]">
-                {t(
-                  language,
-                  `Only ${PRIMARY_ADMIN_EMAIL} currently has access.`,
-                  `वर्तमान में केवल ${PRIMARY_ADMIN_EMAIL} के पास एक्सेस है।`
-                )}
-              </p>
-            ) : (
-              <div className="divide-y divide-[#C59B38]/20 border border-[#C59B38]/30">
-                {authorizedEmails.map((rec) => (
-                  <div
-                    key={rec.emailKey}
-                    className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-[#FBF7EE] text-xs"
-                  >
-                    <div>
-                      <p className="font-mono-nums font-bold text-[#2A0A10]">{rec.email}</p>
-                      <p className="text-[#5C3A31]">
-                        {rec.displayName || 'Authorized User'} ·{' '}
-                        {rec.role === 'secondary_admin'
-                          ? t(language, 'Secondary Admin (#2)', 'द्वितीय एडमिन (#2)')
-                          : t(language, 'Photo & Video Uploader', 'फ़ोटो व वीडियो अपलोडर')}
-                      </p>
-                    </div>
-                    {rec.emailKey !== PRIMARY_ADMIN_EMAIL.toLowerCase() && (
-                      <button
-                        type="button"
-                        disabled={savingAccessAction === rec.emailKey}
-                        onClick={() => handleRevokeEmailAccess(rec.emailKey)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 border border-[#DC2626] text-[#991B1B] hover:bg-[#FEE2E2] font-semibold self-start sm:self-auto"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>{t(language, 'Revoke Access', 'अनुमति हटाएँ')}</span>
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-        </div>
-      )}
 
       {/* TAB 7: WEBSITE CONTENT, ALL SITE BANNERS, LIVE DARSHAN URL & VISITOR BASE */}
       {activeTab === 'settings' && (

@@ -23,9 +23,10 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, db, isAuthorizedAdminEmail } from '../firebase';
 import { useTemple } from '../context/TempleContext';
 import { AdminImageControl } from './AdminImageControl';
+import { DeityArtwork } from './DeityArtwork';
 import { EVENING_AARTI_IMAGE } from '../data/templeDefaults';
 import {
   GalleryPhoto,
@@ -35,6 +36,8 @@ import {
 } from '../types';
 import { clampString, detectDeviceSource, generateRecordId } from '../utils/templeUtils';
 import {
+  computeFileFingerprint,
+  deleteRemoteMediaIfOwned,
   formatFileSize,
   generateImageThumbnail,
   generateVideoThumbnail,
@@ -54,6 +57,7 @@ interface BatchQueueItem {
   localId: string;
   file: File;
   previewUrl: string;
+  fileHash: string;
   kind: 'image' | 'video';
   fileName: string;
   fileSize: number;
@@ -105,11 +109,16 @@ interface AdminBatchMediaManagerProps {
 export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaManagerProps) {
   const {
     language,
+    isAdmin,
+    activeAdminProfile,
     galleryPhotos,
     galleryVideos,
     websiteSettings,
+    saveTempleMutation,
     refreshPublicData,
   } = useTemple();
+
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
 
   const photoBrowseRef = useRef<HTMLInputElement>(null);
   const videoBrowseRef = useRef<HTMLInputElement>(null);
@@ -119,6 +128,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   const [batchRunning, setBatchRunning] = useState(false);
   const [defaultAlbum, setDefaultAlbum] = useState('Deities Darshan');
   const [defaultStatus, setDefaultStatus] = useState<MediaStatus>('approved');
+  const [batchDropActive, setBatchDropActive] = useState(false);
 
   // Unified Library Filter, Selection, Caption Editing, and Reordering
   const [libraryFilter, setLibraryFilter] = useState<'all' | 'photo' | 'video'>('all');
@@ -192,14 +202,22 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     };
   }, []);
 
-  const handleFilesSelected = (
+  const existingPhotoHashes = useMemo(() => {
+    const set = new Set<string>();
+    galleryPhotos.forEach((p) => {
+      if (p.fileHash) set.add(p.fileHash);
+    });
+    return set;
+  }, [galleryPhotos]);
+
+  const handleFilesSelected = async (
     filesList: FileList | null,
     expectedKind?: 'image' | 'video'
   ) => {
     if (!filesList || filesList.length === 0) return;
     onError('');
 
-    const remainingSlots = MAX_BATCH_FILES - queue.length;
+    const remainingSlots = MAX_BATCH_FILES - queueRef.current.length;
     if (remainingSlots <= 0) {
       onError(
         t(
@@ -212,8 +230,9 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     }
 
     const picked = Array.from(filesList).slice(0, remainingSlots);
+    const rejectedReasons: string[] = [];
     if (filesList.length > remainingSlots) {
-      onError(
+      rejectedReasons.push(
         t(
           language,
           `Added first ${remainingSlots} files (maximum ${MAX_BATCH_FILES} per batch).`,
@@ -222,15 +241,34 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
       );
     }
 
-    const rejectedReasons: string[] = [];
+    const currentHashes = new Set(queueRef.current.map((q) => q.fileHash));
+    const currentNames = new Set(
+      queueRef.current.map((q) => `${q.fileName.toLowerCase()}:${q.fileSize}`)
+    );
+
     const newItems: BatchQueueItem[] = [];
 
-    picked.forEach((file) => {
+    for (const file of picked) {
       const check = validateMediaFile(file, expectedKind);
       if (!check.valid || !check.kind) {
         rejectedReasons.push(check.error || file.name);
-        return;
+        continue;
       }
+
+      const nameKey = `${file.name.toLowerCase()}:${file.size}`;
+      const hash = await computeFileFingerprint(file);
+
+      if (currentHashes.has(hash) || currentNames.has(nameKey)) {
+        rejectedReasons.push(`Duplicate skipped: ${file.name}`);
+        continue;
+      }
+      if (check.kind === 'image' && existingPhotoHashes.has(hash)) {
+        rejectedReasons.push(`Already in Temple Gallery: ${file.name}`);
+        continue;
+      }
+
+      currentHashes.add(hash);
+      currentNames.add(nameKey);
 
       const ext = file.name.split('.').pop()?.toUpperCase() || check.kind.toUpperCase();
       const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
@@ -239,6 +277,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         file,
         previewUrl: URL.createObjectURL(file),
+        fileHash: hash,
         kind: check.kind,
         fileName: file.name,
         fileSize: file.size,
@@ -252,7 +291,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
         progress: 0,
         uploadState: 'pending',
       });
-    });
+    }
 
     if (rejectedReasons.length > 0) {
       onError(rejectedReasons.slice(0, 3).join(' '));
@@ -268,7 +307,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   };
 
   const runBatchUpload = async (onlyFailed: boolean) => {
-    if (!auth.currentUser) {
+    if (!isAdmin || !activeAdminProfile) {
       onError('Administrator authentication required.');
       return;
     }
@@ -279,7 +318,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     if (targets.length === 0) return;
 
     setBatchRunning(true);
-    const uid = auth.currentUser.uid;
+    const uid = activeAdminProfile.uid;
     const device = detectDeviceSource();
 
     const maxExistingOrder = orderedList.reduce(
@@ -328,6 +367,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             caption: clampString(item.caption, 400),
             imageUrl: uploaded.url,
             thumbnailUrl: uploaded.thumbUrl || uploaded.url,
+            fileHash: uploaded.fileHash || item.fileHash,
             sortOrder: assignedOrder,
             fileSize: uploaded.size,
             mimeType: uploaded.mimeType,
@@ -336,11 +376,19 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             isSliderFeatured: item.isSliderFeatured,
             uploadedBy: uid,
           };
-          await setDoc(doc(db, 'gallery', recordId), {
-            ...photoDoc,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await saveTempleMutation(
+            'upsertGalleryPhoto',
+            recordId,
+            photoDoc as unknown as Record<string, unknown>,
+            true
+          );
+          if (isFirebaseAdmin) {
+            await setDoc(doc(db, 'gallery', recordId), {
+              ...photoDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
         } else {
           const videoDoc: GalleryVideo = {
             id: recordId,
@@ -357,11 +405,19 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             status: item.status,
             uploadedBy: uid,
           };
-          await setDoc(doc(db, 'videos', recordId), {
-            ...videoDoc,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
+          await saveTempleMutation(
+            'upsertGalleryVideo',
+            recordId,
+            videoDoc as unknown as Record<string, unknown>,
+            true
+          );
+          if (isFirebaseAdmin) {
+            await setDoc(doc(db, 'videos', recordId), {
+              ...videoDoc,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
         }
 
         successCount += 1;
@@ -424,39 +480,38 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     }
   };
 
-  const deleteServerMediaUrl = async (url: string) => {
-    if (!url || !url.startsWith('/uploads/media/')) return;
-    const token = await auth.currentUser?.getIdToken();
-    const filename = url.split('/').pop();
-    if (token && filename) {
-      await fetch(`/api/media/${encodeURIComponent(filename)}`, {
-        method: 'DELETE',
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
-    }
-  };
-
   const handleBulkDelete = async () => {
-    if (selectedKeys.size === 0) return;
+    if (!isAdmin || selectedKeys.size === 0) return;
     setBulkDeleting(true);
     try {
       const selectedEntries = orderedList.filter((e) => selectedKeys.has(e.key));
-      const chunkSize = 400;
-      for (let i = 0; i < selectedEntries.length; i += chunkSize) {
-        const batch = writeBatch(db);
-        const slice = selectedEntries.slice(i, i + chunkSize);
-        for (const entry of slice) {
-          batch.delete(
-            doc(db, entry.kind === 'photo' ? 'gallery' : 'videos', entry.id)
-          );
+      for (const entry of selectedEntries) {
+        await saveTempleMutation(
+          entry.kind === 'photo' ? 'deleteGalleryPhoto' : 'deleteGalleryVideo',
+          entry.id,
+          {},
+          true
+        );
+      }
+
+      if (isFirebaseAdmin) {
+        const chunkSize = 400;
+        for (let i = 0; i < selectedEntries.length; i += chunkSize) {
+          const batch = writeBatch(db);
+          const slice = selectedEntries.slice(i, i + chunkSize);
+          for (const entry of slice) {
+            batch.delete(
+              doc(db, entry.kind === 'photo' ? 'gallery' : 'videos', entry.id)
+            );
+          }
+          await batch.commit().catch(() => {});
         }
-        await batch.commit();
       }
 
       for (const entry of selectedEntries) {
-        await deleteServerMediaUrl(entry.fullUrl);
+        await deleteRemoteMediaIfOwned(entry.fullUrl);
         if (entry.thumbUrl && entry.thumbUrl !== entry.fullUrl) {
-          await deleteServerMediaUrl(entry.thumbUrl);
+          await deleteRemoteMediaIfOwned(entry.thumbUrl);
         }
       }
 
@@ -465,92 +520,120 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
       await refreshPublicData();
       onNotify(`Deleted ${selectedEntries.length} selected media item(s).`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, 'gallery_bulk_delete');
+      onError(err instanceof Error ? err.message : 'Unable to delete selected media.');
     } finally {
       setBulkDeleting(false);
     }
   };
 
   const handleSingleStatus = async (entry: UnifiedMediaEntry, status: MediaStatus) => {
-    if (!auth.currentUser) return;
+    if (!isAdmin || !activeAdminProfile) return;
     const coll = entry.kind === 'photo' ? 'gallery' : 'videos';
     const ref = doc(db, coll, entry.id);
     try {
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, { status, updatedAt: serverTimestamp() });
-      } else {
-        await setDoc(ref, {
-          ...entry.raw,
-          status,
-          uploadedBy: entry.raw.uploadedBy || auth.currentUser.uid,
-          createdAt: entry.raw.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      await saveTempleMutation(
+        entry.kind === 'photo' ? 'upsertGalleryPhoto' : 'upsertGalleryVideo',
+        entry.id,
+        { status, isUpdateOnly: true },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const snap = await getDoc(ref).catch(() => null);
+        if (snap && snap.exists()) {
+          await updateDoc(ref, { status, updatedAt: serverTimestamp() }).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            ...entry.raw,
+            status,
+            uploadedBy: entry.raw.uploadedBy || activeAdminProfile.uid,
+            createdAt: entry.raw.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       await refreshPublicData();
       onNotify(`Updated status of "${entry.title}" to ${status}.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${coll}/${entry.id}`);
+      onError(err instanceof Error ? err.message : 'Failed to update media status.');
     }
   };
 
   const handleToggleSlider = async (photo: GalleryPhoto) => {
-    if (!auth.currentUser) return;
+    if (!isAdmin || !activeAdminProfile) return;
     const ref = doc(db, 'gallery', photo.id);
     try {
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(ref, {
-          isSliderFeatured: !photo.isSliderFeatured,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        await setDoc(ref, {
-          ...photo,
-          isSliderFeatured: !photo.isSliderFeatured,
-          uploadedBy: photo.uploadedBy || auth.currentUser.uid,
-          createdAt: photo.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+      await saveTempleMutation(
+        'upsertGalleryPhoto',
+        photo.id,
+        { isSliderFeatured: !photo.isSliderFeatured, isUpdateOnly: true },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const snap = await getDoc(ref).catch(() => null);
+        if (snap && snap.exists()) {
+          await updateDoc(ref, {
+            isSliderFeatured: !photo.isSliderFeatured,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            ...photo,
+            isSliderFeatured: !photo.isSliderFeatured,
+            uploadedBy: photo.uploadedBy || activeAdminProfile.uid,
+            createdAt: photo.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       await refreshPublicData();
       onNotify(`Updated Home slider flag for "${photo.title}".`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `gallery/${photo.id}`);
+      onError(err instanceof Error ? err.message : 'Failed to toggle home slider status.');
     }
   };
 
   const handleSaveCaptionAndTitle = async (entry: UnifiedMediaEntry) => {
-    if (!auth.currentUser) return;
+    if (!isAdmin || !activeAdminProfile) return;
     const coll = entry.kind === 'photo' ? 'gallery' : 'videos';
     const ref = doc(db, coll, entry.id);
     const cleanTitle = clampString(titleDraft || entry.title, 120);
     const cleanText = clampString(captionDraft, entry.kind === 'photo' ? 400 : 500);
     try {
-      const snap = await getDoc(ref);
-      if (snap.exists()) {
-        await updateDoc(
-          ref,
-          entry.kind === 'photo'
-            ? { title: cleanTitle, caption: cleanText, updatedAt: serverTimestamp() }
-            : { title: cleanTitle, description: cleanText, updatedAt: serverTimestamp() }
-        );
-      } else {
-        await setDoc(ref, {
-          ...entry.raw,
+      await saveTempleMutation(
+        entry.kind === 'photo' ? 'upsertGalleryPhoto' : 'upsertGalleryVideo',
+        entry.id,
+        {
           title: cleanTitle,
           ...(entry.kind === 'photo' ? { caption: cleanText } : { description: cleanText }),
-          uploadedBy: entry.raw.uploadedBy || auth.currentUser.uid,
-          createdAt: entry.raw.createdAt || serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
+          isUpdateOnly: true,
+        },
+        true
+      );
+      if (isFirebaseAdmin) {
+        const snap = await getDoc(ref).catch(() => null);
+        if (snap && snap.exists()) {
+          await updateDoc(
+            ref,
+            entry.kind === 'photo'
+              ? { title: cleanTitle, caption: cleanText, updatedAt: serverTimestamp() }
+              : { title: cleanTitle, description: cleanText, updatedAt: serverTimestamp() }
+          ).catch(() => {});
+        } else {
+          await setDoc(ref, {
+            ...entry.raw,
+            title: cleanTitle,
+            ...(entry.kind === 'photo' ? { caption: cleanText } : { description: cleanText }),
+            uploadedBy: entry.raw.uploadedBy || activeAdminProfile.uid,
+            createdAt: entry.raw.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
       }
       setEditingCaptionKey(null);
       await refreshPublicData();
       onNotify(`Updated details for "${cleanTitle}".`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${coll}/${entry.id}`);
+      onError(err instanceof Error ? err.message : 'Failed to save title and caption.');
     }
   };
 
@@ -567,77 +650,91 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   };
 
   const handleSaveOrder = async () => {
-    if (!auth.currentUser || orderedList.length === 0) return;
+    if (!isAdmin || !activeAdminProfile || orderedList.length === 0) return;
     setSavingOrder(true);
-    const uid = auth.currentUser.uid;
+    const uid = activeAdminProfile.uid;
     try {
       const normalized = orderedList.map((entry, idx) => ({
         ...entry,
         sortOrder: (idx + 1) * 10,
       }));
 
-      // Split into batches of 400 to respect Firestore 500-write batch limit
-      for (let i = 0; i < normalized.length; i += 400) {
-        const batch = writeBatch(db);
-        const slice = normalized.slice(i, i + 400);
-        for (const entry of slice) {
-          const coll = entry.kind === 'photo' ? 'gallery' : 'videos';
-          const ref = doc(db, coll, entry.id);
-          const snap = await getDoc(ref);
-          if (snap.exists()) {
-            batch.update(ref, {
-              sortOrder: entry.sortOrder,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            batch.set(ref, {
-              ...entry.raw,
-              sortOrder: entry.sortOrder,
-              uploadedBy: entry.raw.uploadedBy || uid,
-              createdAt: entry.raw.createdAt || serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
+      for (const entry of normalized) {
+        await saveTempleMutation(
+          entry.kind === 'photo' ? 'upsertGalleryPhoto' : 'upsertGalleryVideo',
+          entry.id,
+          { sortOrder: entry.sortOrder, isUpdateOnly: true },
+          true
+        );
+      }
+
+      if (isFirebaseAdmin) {
+        for (let i = 0; i < normalized.length; i += 400) {
+          const batch = writeBatch(db);
+          const slice = normalized.slice(i, i + 400);
+          for (const entry of slice) {
+            const coll = entry.kind === 'photo' ? 'gallery' : 'videos';
+            const ref = doc(db, coll, entry.id);
+            const snap = await getDoc(ref).catch(() => null);
+            if (snap && snap.exists()) {
+              batch.update(ref, {
+                sortOrder: entry.sortOrder,
+                updatedAt: serverTimestamp(),
+              });
+            } else {
+              batch.set(ref, {
+                ...entry.raw,
+                sortOrder: entry.sortOrder,
+                uploadedBy: entry.raw.uploadedBy || uid,
+                createdAt: entry.raw.createdAt || serverTimestamp(),
+                updatedAt: serverTimestamp(),
+              });
+            }
           }
+          await batch.commit().catch(() => {});
         }
-        await batch.commit();
       }
 
       setOrderDirty(false);
       await refreshPublicData();
       onNotify('Saved gallery slideshow order across all photos & videos.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'gallery_reorder');
+      onError(err instanceof Error ? err.message : 'Unable to save media order.');
     } finally {
       setSavingOrder(false);
     }
   };
 
   const handleDurationSave = async (seconds: SlideDurationSeconds) => {
+    if (!isAdmin) return;
     setSavingDuration(true);
     try {
-      await setDoc(doc(db, 'website_settings', 'main'), {
-        templeName: clampString(websiteSettings.templeName, 120),
-        hindiName: clampString(websiteSettings.hindiName, 120),
-        tagline: clampString(websiteSettings.tagline, 200),
-        location: clampString(websiteSettings.location, 200),
-        welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-        welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-        aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-        darshanHours: clampString(websiteSettings.darshanHours, 200),
-        contactPerson: clampString(websiteSettings.contactPerson, 100),
-        mobile: clampString(websiteSettings.mobile, 30),
-        whatsapp: clampString(websiteSettings.whatsapp, 30),
-        liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-        liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-        heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
-        aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
-        gallerySlideDuration: seconds,
-        updatedAt: serverTimestamp(),
-      });
+      await saveTempleMutation('updateSettings', 'main', { gallerySlideDuration: seconds }, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'website_settings', 'main'), {
+          templeName: clampString(websiteSettings.templeName, 120),
+          hindiName: clampString(websiteSettings.hindiName, 120),
+          tagline: clampString(websiteSettings.tagline, 200),
+          location: clampString(websiteSettings.location, 200),
+          welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
+          welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
+          aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
+          darshanHours: clampString(websiteSettings.darshanHours, 200),
+          contactPerson: clampString(websiteSettings.contactPerson, 100),
+          mobile: clampString(websiteSettings.mobile, 30),
+          whatsapp: clampString(websiteSettings.whatsapp, 30),
+          liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
+          liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
+          heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
+          aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
+          gallerySlideDuration: seconds,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
       onNotify(`Gallery photo slideshow timing updated to ${seconds} seconds.`);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, 'website_settings/main');
+      onError(err instanceof Error ? err.message : 'Unable to update slide timing.');
     } finally {
       setSavingDuration(false);
     }
@@ -822,25 +919,51 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
           </div>
         </div>
 
-        {/* Dropzone Trigger */}
-        <button
-          type="button"
-          disabled={batchRunning}
-          onClick={() => allMediaBrowseRef.current?.click()}
-          className="w-full flex flex-col items-center justify-center border-2 border-dashed border-[#C59B38]/65 bg-[#FBF7EE] hover:bg-[#F3EAD8] p-7 cursor-pointer transition-colors text-center disabled:opacity-60"
+        {/* Drag-and-Drop & Click-to-Browse Dropzone Trigger */}
+        <div
+          role="button"
+          tabIndex={0}
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!batchRunning) setBatchDropActive(true);
+          }}
+          onDragLeave={() => setBatchDropActive(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setBatchDropActive(false);
+            if (!batchRunning && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+              void handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+          onClick={() => {
+            if (!batchRunning) allMediaBrowseRef.current?.click();
+          }}
+          onKeyDown={(e) => {
+            if (!batchRunning && (e.key === 'Enter' || e.key === ' ')) {
+              e.preventDefault();
+              allMediaBrowseRef.current?.click();
+            }
+          }}
+          className={`w-full flex flex-col items-center justify-center border-2 border-dashed p-7 cursor-pointer transition-colors text-center ${
+            batchRunning ? 'opacity-60 pointer-events-none' : ''
+          } ${
+            batchDropActive
+              ? 'border-[#E66C14] bg-[#FEF3C7]/65'
+              : 'border-[#C59B38]/65 bg-[#FBF7EE] hover:bg-[#F3EAD8]'
+          }`}
         >
           <Upload className="w-8 h-8 text-[#4A0E17] mb-2" />
           <span className="text-sm font-semibold text-[#2A0A10]">
             {t(
               language,
-              'Click to Browse Multiple Photos & Videos (10, 50, 100, or up to 500 files)',
-              'एक साथ कई फ़ोटो और वीडियो चुनने के लिए क्लिक करें (अधिकतम 500 फ़ाइलें)'
+              'Drag & Drop or Click to Browse Multiple Photos & Videos (up to 500 files)',
+              'एक साथ कई फ़ोटो और वीडियो ड्रैग करें या चुनने के लिए क्लिक करें (अधिकतम 500 फ़ाइलें)'
             )}
           </span>
           <span className="text-xs text-[#6E493E] mt-1">
             JPG · JPEG · PNG · WEBP · GIF · MP4 · WEBM · MOV (max 150 MB per file)
           </span>
-        </button>
+        </div>
 
         {/* Upload Queue Progress & Summary */}
         {queue.length > 0 && (
@@ -1255,14 +1378,26 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
 
                 {/* Image / Video Thumbnail */}
                 <div className="aspect-[4/3] bg-[#1A0408] overflow-hidden relative">
-                  <img
-                    src={entry.thumbUrl}
-                    alt={entry.title}
-                    loading="lazy"
-                    decoding="async"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
+                  {entry.kind === 'photo' ? (
+                    <DeityArtwork
+                      imageUrl={entry.thumbUrl}
+                      name={entry.title}
+                      hindiName={entry.title}
+                      className="w-full h-full"
+                    />
+                  ) : (
+                    <img
+                      src={entry.thumbUrl}
+                      alt={entry.title}
+                      loading="lazy"
+                      decoding="async"
+                      referrerPolicy="no-referrer"
+                      onError={(e) => {
+                        e.currentTarget.src = EVENING_AARTI_IMAGE;
+                      }}
+                      className="w-full h-full object-cover"
+                    />
+                  )}
                   {entry.kind === 'video' && (
                     <span className="absolute bottom-2 left-2 px-2 py-0.5 bg-[#E66C14] text-white text-[10px] font-semibold">
                       {entry.fullUrl ? 'MP4/Video Ready' : 'Cover Only / Standby'}

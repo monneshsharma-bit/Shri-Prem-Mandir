@@ -1,7 +1,8 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -17,12 +18,19 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  ADMIN_1_EMAIL,
+  ADMIN_2_EMAIL,
+  ADMIN_2_MOBILE_DISPLAY,
   auth,
   db,
   handleFirestoreError,
+  isAuthorizedAdminEmail,
+  isPrimaryAdminEmail,
+  isSecondaryAdminEmail,
   OperationType,
-  PRIMARY_ADMIN_EMAIL,
+  signOutUser,
   testConnection,
+  updateAuthorizedProfile,
 } from '../firebase';
 import {
   DEFAULT_AARTI_LIST,
@@ -37,6 +45,7 @@ import {
 } from '../data/templeDefaults';
 import {
   AartiItem,
+  AdminProfileSession,
   AdminRole,
   DeityProfile,
   FestivalEvent,
@@ -50,6 +59,7 @@ import {
 } from '../types';
 import { AppLanguage } from '../data/translations';
 import { clampString } from '../utils/templeUtils';
+import { setMediaAuthTokenProvider } from '../utils/mediaUpload';
 
 export interface ReplaceWebsiteImageInput {
   slotId: string;
@@ -61,14 +71,54 @@ export interface ReplaceWebsiteImageInput {
   thumbnailUrl?: string;
 }
 
+export type TempleMutationAction =
+  | 'setImageSlot'
+  | 'restoreImageSlot'
+  | 'deleteImageSlot'
+  | 'upsertDeity'
+  | 'upsertGalleryPhoto'
+  | 'deleteGalleryPhoto'
+  | 'upsertGalleryVideo'
+  | 'deleteGalleryVideo'
+  | 'upsertFestival'
+  | 'deleteFestival'
+  | 'upsertNotification'
+  | 'deleteNotification'
+  | 'upsertAarti'
+  | 'updateSettings';
+
+interface TempleStateOverlay {
+  imageSlots?: Record<string, ImageSlotRecord>;
+  deityOverrides?: Record<string, Partial<DeityProfile>>;
+  galleryAdded?: GalleryPhoto[];
+  galleryUpdated?: Record<string, Partial<GalleryPhoto>>;
+  galleryDeletedIds?: string[];
+  videosAdded?: GalleryVideo[];
+  videosUpdated?: Record<string, Partial<GalleryVideo>>;
+  videosDeletedIds?: string[];
+  festivalsAdded?: FestivalEvent[];
+  festivalsUpdated?: Record<string, Partial<FestivalEvent>>;
+  festivalsDeletedIds?: string[];
+  notificationsAdded?: TempleNotification[];
+  notificationsUpdated?: Record<string, Partial<TempleNotification>>;
+  notificationsDeletedIds?: string[];
+  aartiUpdated?: Record<string, Partial<AartiItem>>;
+  settingsOverride?: Partial<WebsiteSettings>;
+}
+
 interface TempleContextValue {
   language: AppLanguage;
   setLanguage: (lang: AppLanguage) => void;
   authReady: boolean;
   user: User | null;
+  otpAdmin: AdminProfileSession | null;
+  activeAdminProfile: AdminProfileSession | null;
   isAdmin: boolean;
   adminRole: AdminRole | null;
   isSuperAdmin: boolean;
+  isDevoteeUser: boolean;
+  authRejectionError: string;
+  clearAuthRejectionError: () => void;
   loadingData: boolean;
   websiteSettings: WebsiteSettings;
   deities: DeityProfile[];
@@ -84,10 +134,27 @@ interface TempleContextValue {
   openDonationModal: (note?: string) => void;
   closeDonationModal: () => void;
   refreshAdminStatus: () => Promise<void>;
+  loginWithOtpSession: (token: string, admin: {
+    uid: string;
+    email: string;
+    displayName: string;
+    photoURL: string;
+    mobile: string;
+  }) => Promise<void>;
+  logoutAll: () => Promise<void>;
+  updateAdminAccountProfile: (updates: { displayName?: string; photoURL?: string }) => Promise<void>;
+  saveTempleMutation: (
+    action: TempleMutationAction,
+    id?: string,
+    payload?: Record<string, unknown>,
+    skipRefresh?: boolean
+  ) => Promise<void>;
+  getAdminRequestHeaders: () => Promise<Record<string, string>>;
   refreshPublicData: () => Promise<void>;
   seedInitialTempleContent: () => Promise<void>;
   replaceWebsiteImage: (input: ReplaceWebsiteImageInput) => Promise<void>;
   restorePreviousWebsiteImage: (slotId: string, overrideUrl?: string) => Promise<void>;
+  deleteWebsiteImageSlot: (slotId: string) => Promise<void>;
 }
 
 const DEFAULT_VISITOR_BASE = 10828;
@@ -133,10 +200,13 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.lang = language;
   }, [language]);
 
-  const [authReady, setAuthReady] = useState(false);
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  const [otpSessionChecked, setOtpSessionChecked] = useState(false);
   const [user, setUser] = useState<User | null>(null);
-  const [isAdmin, setIsAdmin] = useState(false);
-  const [adminRole, setAdminRole] = useState<AdminRole | null>(null);
+  const [otpAdmin, setOtpAdmin] = useState<AdminProfileSession | null>(null);
+  const otpTokenRef = useRef<string | null>(null);
+
+  const [authRejectionError, setAuthRejectionError] = useState('');
   const [loadingData, setLoadingData] = useState(true);
 
   const [websiteSettings, setWebsiteSettings] =
@@ -152,6 +222,15 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
   const [donationModalOpen, setDonationModalOpen] = useState(false);
   const [donationModalNote, setDonationModalNote] = useState('');
 
+  // Keep media upload pipeline synced with in-memory OTP token (never localStorage)
+  useEffect(() => {
+    setMediaAuthTokenProvider(() => otpTokenRef.current);
+  }, []);
+
+  const clearAuthRejectionError = useCallback(() => {
+    setAuthRejectionError('');
+  }, []);
+
   const openDonationModal = useCallback((note?: string) => {
     setDonationModalNote(note || '');
     setDonationModalOpen(true);
@@ -162,60 +241,208 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     setDonationModalNote('');
   }, []);
 
-  const resolveUserAuthorization = useCallback(async (currentUser: User | null) => {
-    if (!currentUser || !currentUser.emailVerified || !currentUser.email) {
-      setIsAdmin(false);
-      setAdminRole(null);
+  // Derived authorization across BOTH Admin 1 & Admin 2 (Firebase Auth + optional OTP session)
+  const isFirebasePrimaryAdmin = Boolean(
+    user && isAuthorizedAdminEmail(user.email) && user.emailVerified
+  );
+  const isOtpSecondaryAdmin = Boolean(otpAdmin && isSecondaryAdminEmail(otpAdmin.email));
+  const isAdmin = isFirebasePrimaryAdmin || isOtpSecondaryAdmin;
+  const adminRole: AdminRole | null =
+    isFirebasePrimaryAdmin && user
+      ? isPrimaryAdminEmail(user.email)
+        ? 'primary_admin'
+        : 'secondary_admin'
+      : isOtpSecondaryAdmin
+      ? 'secondary_admin'
+      : null;
+  const isSuperAdmin = isAdmin;
+  const isDevoteeUser = Boolean(user && !isAdmin);
+  const authReady = firebaseReady && otpSessionChecked;
+
+  const activeAdminProfile: AdminProfileSession | null = useMemo(() => {
+    if (isFirebasePrimaryAdmin && user) {
+      const isSecond = isSecondaryAdminEmail(user.email);
+      return {
+        uid: user.uid,
+        email: user.email || (isSecond ? ADMIN_2_EMAIL : ADMIN_1_EMAIL),
+        displayName: user.displayName || (isSecond ? 'Mr. Manish Sharma' : 'Mr. Monesh Sharma'),
+        photoURL: user.photoURL || '',
+        mobile: isSecond ? ADMIN_2_MOBILE_DISPLAY : '',
+        role: isSecond ? 'secondary_admin' : 'primary_admin',
+        authMethod: 'firebase',
+        hasPasswordProvider: Boolean(user.providerData?.some((p) => p.providerId === 'password')),
+        hasGoogleProvider: Boolean(user.providerData?.some((p) => p.providerId === 'google.com')),
+      };
+    }
+    if (isOtpSecondaryAdmin && otpAdmin) {
+      return otpAdmin;
+    }
+    return null;
+  }, [isFirebasePrimaryAdmin, isOtpSecondaryAdmin, otpAdmin, user]);
+
+  const resolveFirebaseUser = useCallback(async (currentUser: User | null) => {
+    if (!currentUser) {
+      setUser(null);
       return;
     }
 
-    const emailLower = currentUser.email.toLowerCase().trim();
-    if (emailLower === PRIMARY_ADMIN_EMAIL.toLowerCase()) {
-      setIsAdmin(true);
-      setAdminRole('primary_admin');
-      return;
-    }
+    setAuthRejectionError('');
+    setUser(currentUser);
+  }, []);
 
+  const refreshOtpSession = useCallback(async () => {
     try {
-      const [emailSnap, uidSnap] = await Promise.all([
-        getDoc(doc(db, 'admin_emails', emailLower)).catch(() => null),
-        getDoc(doc(db, 'admins', currentUser.uid)).catch(() => null),
-      ]);
-
-      if (emailSnap && emailSnap.exists()) {
-        const data = emailSnap.data() as { role?: AdminRole };
-        setIsAdmin(true);
-        setAdminRole(data?.role || 'media_uploader');
-        return;
+      const headers: Record<string, string> = {};
+      if (otpTokenRef.current) {
+        headers.Authorization = `Bearer ${otpTokenRef.current}`;
       }
-
-      if (uidSnap && uidSnap.exists()) {
-        setIsAdmin(true);
-        setAdminRole('secondary_admin');
-        return;
+      const res = await fetch('/api/auth/session', {
+        credentials: 'include',
+        headers,
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          token?: string;
+          admin?: {
+            uid: string;
+            email: string;
+            displayName: string;
+            photoURL: string;
+            mobile: string;
+          };
+        };
+        if (data.authenticated && data.admin && isSecondaryAdminEmail(data.admin.email)) {
+          if (data.token) otpTokenRef.current = data.token;
+          setOtpAdmin({
+            uid: data.admin.uid,
+            email: data.admin.email,
+            displayName: data.admin.displayName || 'Mr. Manish Sharma',
+            photoURL: data.admin.photoURL || '',
+            mobile: data.admin.mobile || ADMIN_2_MOBILE_DISPLAY,
+            role: 'secondary_admin',
+            authMethod: 'mobile_otp',
+          });
+        } else {
+          otpTokenRef.current = null;
+          setOtpAdmin(null);
+        }
       }
-
-      setIsAdmin(false);
-      setAdminRole(null);
     } catch {
-      setIsAdmin(false);
-      setAdminRole(null);
+      // Ignore if backend unavailable
+    } finally {
+      setOtpSessionChecked(true);
     }
   }, []);
 
   const refreshAdminStatus = useCallback(async () => {
-    await resolveUserAuthorization(auth.currentUser);
-  }, [resolveUserAuthorization]);
+    if (auth.currentUser) {
+      await auth.currentUser.reload().catch(() => {});
+    }
+    await resolveFirebaseUser(auth.currentUser);
+    await refreshOtpSession();
+  }, [refreshOtpSession, resolveFirebaseUser]);
+
+  const loginWithOtpSession = useCallback(
+    async (
+      token: string,
+      admin: {
+        uid: string;
+        email: string;
+        displayName: string;
+        photoURL: string;
+        mobile: string;
+      }
+    ) => {
+      if (!isSecondaryAdminEmail(admin.email)) {
+        throw new Error('Unauthorized OTP account.');
+      }
+      // Clear any previous Firebase visitor/other session cleanly
+      if (auth.currentUser) {
+        await signOutUser().catch(() => {});
+      }
+      otpTokenRef.current = token;
+      setOtpAdmin({
+        uid: admin.uid,
+        email: admin.email,
+        displayName: admin.displayName || 'Mr. Manish Sharma',
+        photoURL: admin.photoURL || '',
+        mobile: admin.mobile || ADMIN_2_MOBILE_DISPLAY,
+        role: 'secondary_admin',
+        authMethod: 'mobile_otp',
+      });
+      setAuthRejectionError('');
+    },
+    []
+  );
+
+  const logoutAll = useCallback(async () => {
+    otpTokenRef.current = null;
+    setOtpAdmin(null);
+    await fetch('/api/auth/logout', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'X-Requested-With': 'ShriPremMandir' },
+    }).catch(() => {});
+    if (auth.currentUser) {
+      await signOutUser().catch(() => {});
+    }
+    setUser(null);
+  }, []);
+
+  const getAdminRequestHeaders = useCallback(async (): Promise<Record<string, string>> => {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'ShriPremMandir',
+    };
+    if (otpTokenRef.current) {
+      headers.Authorization = `Bearer ${otpTokenRef.current}`;
+      return headers;
+    }
+    if (auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email)) {
+      const idToken = await auth.currentUser.getIdToken(true);
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+    return headers;
+  }, []);
+
+  const updateAdminAccountProfile = useCallback(
+    async (updates: { displayName?: string; photoURL?: string }) => {
+      if (!isAdmin || !activeAdminProfile) {
+        throw new Error('Authorized Mandir Admin sign-in required.');
+      }
+
+      if (activeAdminProfile.authMethod === 'firebase' && auth.currentUser) {
+        await updateAuthorizedProfile(updates);
+      }
+
+      const headers = await getAdminRequestHeaders();
+      const res = await fetch('/api/admin/account', {
+        method: 'PATCH',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(updates),
+      });
+
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Failed to save administrator profile.');
+      }
+
+      await refreshAdminStatus();
+    },
+    [activeAdminProfile, getAdminRequestHeaders, isAdmin, refreshAdminStatus]
+  );
 
   useEffect(() => {
     testConnection();
+    refreshOtpSession();
     const unsub = onAuthStateChanged(auth, async (currentUser) => {
-      setUser(currentUser);
-      await resolveUserAuthorization(currentUser);
-      setAuthReady(true);
+      await resolveFirebaseUser(currentUser);
+      setFirebaseReady(true);
     });
     return unsub;
-  }, [resolveUserAuthorization]);
+  }, [refreshOtpSession, resolveFirebaseUser]);
 
   const trackUniqueVisitor = useCallback(async () => {
     const todayKey = new Date().toISOString().slice(0, 10);
@@ -316,6 +543,8 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
   const refreshPublicData = useCallback(async () => {
     setLoadingData(true);
     try {
+      const canQueryFirestoreAdmin = isFirebasePrimaryAdmin;
+
       const [
         settingsSnap,
         deitiesSnap,
@@ -325,88 +554,193 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         videosSnap,
         notifSnap,
         slotsSnap,
+        overlayRes,
       ] = await Promise.all([
-        getDoc(doc(db, 'website_settings', 'main')),
-        getDocs(query(collection(db, 'deities'), orderBy('order', 'asc'), limit(30))),
-        getDocs(query(collection(db, 'aarti'), orderBy('order', 'asc'), limit(30))),
-        getDocs(query(collection(db, 'festivals'), orderBy('date', 'asc'), limit(50))),
+        getDoc(doc(db, 'website_settings', 'main')).catch(() => null),
+        getDocs(query(collection(db, 'deities'), orderBy('order', 'asc'), limit(30))).catch(() => null),
+        getDocs(query(collection(db, 'aarti'), orderBy('order', 'asc'), limit(30))).catch(() => null),
+        getDocs(query(collection(db, 'festivals'), orderBy('date', 'asc'), limit(50))).catch(() => null),
         getDocs(
-          isAdmin
+          canQueryFirestoreAdmin
             ? query(collection(db, 'gallery'), limit(500))
             : query(collection(db, 'gallery'), where('status', '==', 'approved'), limit(500))
-        ),
+        ).catch(() => null),
         getDocs(
-          isAdmin
+          canQueryFirestoreAdmin
             ? query(collection(db, 'videos'), limit(500))
             : query(collection(db, 'videos'), where('status', '==', 'approved'), limit(500))
-        ),
-        getDocs(query(collection(db, 'notifications'), orderBy('programDate', 'desc'), limit(35))),
-        getDocs(query(collection(db, 'image_slots'), limit(150))),
+        ).catch(() => null),
+        getDocs(query(collection(db, 'notifications'), orderBy('programDate', 'desc'), limit(35))).catch(() => null),
+        getDocs(query(collection(db, 'image_slots'), limit(150))).catch(() => null),
+        fetch('/api/temple-state').then((r) => (r.ok ? r.json() : null)).catch(() => null),
       ]);
 
-      if (settingsSnap.exists()) {
-        setWebsiteSettings({
-          ...DEFAULT_WEBSITE_SETTINGS,
-          ...(settingsSnap.data() as WebsiteSettings),
+      const overlay = (overlayRes || {}) as TempleStateOverlay;
+
+      // 1. Settings
+      const baseSettings =
+        settingsSnap && settingsSnap.exists()
+          ? { ...DEFAULT_WEBSITE_SETTINGS, ...(settingsSnap.data() as WebsiteSettings) }
+          : { ...DEFAULT_WEBSITE_SETTINGS };
+      setWebsiteSettings({
+        ...baseSettings,
+        ...(overlay.settingsOverride || {}),
+      });
+
+      // 2. Deities
+      const baseDeities =
+        deitiesSnap && !deitiesSnap.empty
+          ? deitiesSnap.docs.map((d) => d.data() as DeityProfile)
+          : DEFAULT_DEITIES;
+      const deityOverrides = overlay.deityOverrides || {};
+      setDeities(
+        baseDeities.map((d) => (deityOverrides[d.id] ? { ...d, ...deityOverrides[d.id] } : d))
+      );
+
+      // 3. Aarti
+      let baseAarti =
+        aartiSnap && !aartiSnap.empty
+          ? aartiSnap.docs
+              .map((d) => d.data() as AartiItem)
+              .filter((item) => item.id !== 'shayan-aarti')
+              .map((item) =>
+                item.id === 'sandhya-aarti' && item.timing === '07:00 PM – 07:45 PM'
+                  ? { ...item, timing: '07:00 PM – 08:45 PM' }
+                  : item
+              )
+          : DEFAULT_AARTI_LIST;
+      if (baseAarti.length === 0) baseAarti = DEFAULT_AARTI_LIST;
+      const aartiUpdated = overlay.aartiUpdated || {};
+      setAartiList(
+        baseAarti.map((item) => (aartiUpdated[item.id] ? { ...item, ...aartiUpdated[item.id] } : item))
+      );
+
+      // 4. Festivals
+      const baseFestivals =
+        festivalsSnap && !festivalsSnap.empty
+          ? festivalsSnap.docs.map((d) => d.data() as FestivalEvent)
+          : DEFAULT_FESTIVALS;
+      const festDeleted = new Set(overlay.festivalsDeletedIds || []);
+      const festMap = new Map<string, FestivalEvent>();
+      for (const f of baseFestivals) {
+        if (!festDeleted.has(f.id)) {
+          festMap.set(f.id, { ...f, ...(overlay.festivalsUpdated?.[f.id] || {}) });
+        }
+      }
+      for (const added of overlay.festivalsAdded || []) {
+        if (!festDeleted.has(added.id)) {
+          festMap.set(added.id, added);
+        }
+      }
+      setFestivals(Array.from(festMap.values()));
+
+      // 5. Gallery Photos
+      const basePhotos =
+        gallerySnap && !gallerySnap.empty
+          ? gallerySnap.docs.map((d) => d.data() as GalleryPhoto)
+          : DEFAULT_GALLERY_PHOTOS;
+      const photoDeleted = new Set(overlay.galleryDeletedIds || []);
+      const photoMap = new Map<string, GalleryPhoto>();
+      for (const p of basePhotos) {
+        if (!photoDeleted.has(p.id)) {
+          photoMap.set(p.id, { ...p, ...(overlay.galleryUpdated?.[p.id] || {}) });
+        }
+      }
+      for (const added of overlay.galleryAdded || []) {
+        if (!photoDeleted.has(added.id) && (added.status === 'approved' || isAdmin)) {
+          photoMap.set(added.id, added);
+        }
+      }
+      setGalleryPhotos(sortByMediaOrder(Array.from(photoMap.values())));
+
+      // 6. Gallery Videos
+      const baseVideos =
+        videosSnap && !videosSnap.empty
+          ? videosSnap.docs.map((d) => d.data() as GalleryVideo)
+          : DEFAULT_GALLERY_VIDEOS;
+      const videoDeleted = new Set(overlay.videosDeletedIds || []);
+      const videoMap = new Map<string, GalleryVideo>();
+      for (const v of baseVideos) {
+        if (!videoDeleted.has(v.id)) {
+          videoMap.set(v.id, { ...v, ...(overlay.videosUpdated?.[v.id] || {}) });
+        }
+      }
+      for (const added of overlay.videosAdded || []) {
+        if (!videoDeleted.has(added.id) && (added.status === 'approved' || isAdmin)) {
+          videoMap.set(added.id, added);
+        }
+      }
+      setGalleryVideos(sortByMediaOrder(Array.from(videoMap.values())));
+
+      // 7. Notifications
+      const baseNotifs =
+        notifSnap && !notifSnap.empty
+          ? notifSnap.docs.map((d) => d.data() as TempleNotification)
+          : DEFAULT_NOTIFICATIONS;
+      const notifDeleted = new Set(overlay.notificationsDeletedIds || []);
+      const notifMap = new Map<string, TempleNotification>();
+      for (const n of baseNotifs) {
+        if (!notifDeleted.has(n.id)) {
+          notifMap.set(n.id, { ...n, ...(overlay.notificationsUpdated?.[n.id] || {}) });
+        }
+      }
+      for (const added of overlay.notificationsAdded || []) {
+        if (!notifDeleted.has(added.id)) {
+          notifMap.set(added.id, added);
+        }
+      }
+      setNotifications(Array.from(notifMap.values()));
+
+      // 8. Image Slots
+      const slotMap: Record<string, ImageSlotRecord> = {};
+      if (slotsSnap) {
+        slotsSnap.docs.forEach((d) => {
+          const data = d.data() as ImageSlotRecord;
+          slotMap[data.slotId || d.id] = data;
         });
       }
-
-      if (!deitiesSnap.empty) {
-        setDeities(deitiesSnap.docs.map((d) => d.data() as DeityProfile));
-      } else {
-        setDeities(DEFAULT_DEITIES);
+      if (overlay.imageSlots) {
+        Object.entries(overlay.imageSlots).forEach(([slotId, slotRec]) => {
+          slotMap[slotId] = slotRec;
+        });
       }
-
-      if (!aartiSnap.empty) {
-        const cleanedAarti = aartiSnap.docs
-          .map((d) => d.data() as AartiItem)
-          .filter((item) => item.id !== 'shayan-aarti')
-          .map((item) =>
-            item.id === 'sandhya-aarti' && item.timing === '07:00 PM – 07:45 PM'
-              ? { ...item, timing: '07:00 PM – 08:45 PM' }
-              : item
-          );
-        setAartiList(cleanedAarti.length > 0 ? cleanedAarti : DEFAULT_AARTI_LIST);
-      } else {
-        setAartiList(DEFAULT_AARTI_LIST);
-      }
-
-      if (!festivalsSnap.empty) {
-        setFestivals(festivalsSnap.docs.map((d) => d.data() as FestivalEvent));
-      } else {
-        setFestivals(DEFAULT_FESTIVALS);
-      }
-
-      if (!gallerySnap.empty) {
-        setGalleryPhotos(sortByMediaOrder(gallerySnap.docs.map((d) => d.data() as GalleryPhoto)));
-      } else {
-        setGalleryPhotos(DEFAULT_GALLERY_PHOTOS);
-      }
-
-      if (!videosSnap.empty) {
-        setGalleryVideos(sortByMediaOrder(videosSnap.docs.map((d) => d.data() as GalleryVideo)));
-      } else {
-        setGalleryVideos(DEFAULT_GALLERY_VIDEOS);
-      }
-
-      if (!notifSnap.empty) {
-        setNotifications(notifSnap.docs.map((d) => d.data() as TempleNotification));
-      } else {
-        setNotifications(DEFAULT_NOTIFICATIONS);
-      }
-
-      const slotMap: Record<string, ImageSlotRecord> = {};
-      slotsSnap.docs.forEach((d) => {
-        const data = d.data() as ImageSlotRecord;
-        slotMap[data.slotId || d.id] = data;
-      });
       setImageSlots(slotMap);
     } catch (error) {
-      console.warn('Loading default temple catalog:', error);
+      console.warn('Loading temple catalog fallback:', error);
     } finally {
       setLoadingData(false);
     }
-  }, [isAdmin]);
+  }, [isAdmin, isFirebasePrimaryAdmin]);
+
+  const saveTempleMutation = useCallback(
+    async (
+      action: TempleMutationAction,
+      id?: string,
+      payload?: Record<string, unknown>,
+      skipRefresh = false
+    ) => {
+      if (!isAdmin) {
+        throw new Error('Authorized Mandir Admin sign-in required.');
+      }
+      const headers = await getAdminRequestHeaders();
+      const res = await fetch('/api/admin/temple-mutation', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ action, id, payload }),
+      });
+
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || `Failed to save temple update (${res.status}).`);
+      }
+
+      if (!skipRefresh) {
+        await refreshPublicData();
+      }
+    },
+    [getAdminRequestHeaders, isAdmin, refreshPublicData]
+  );
 
   useEffect(() => {
     if (!authReady) return;
@@ -438,9 +772,15 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
   }, [trackUniqueVisitor]);
 
   const seedInitialTempleContent = useCallback(async () => {
-    if (!isAdmin || !auth.currentUser) {
+    if (!isAdmin) {
       throw new Error('Administrator sign-in required.');
     }
+    if (!isFirebasePrimaryAdmin || !auth.currentUser) {
+      // Admin 2 uses server-persisted defaults; refresh is sufficient
+      await refreshPublicData();
+      return;
+    }
+
     const uid = auth.currentUser.uid;
     const batch = writeBatch(db);
 
@@ -507,7 +847,7 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, 'seedInitialTempleContent');
     }
-  }, [isAdmin, refreshPublicData, websiteSettings.gallerySlideDuration]);
+  }, [isAdmin, isFirebasePrimaryAdmin, refreshPublicData, websiteSettings.gallerySlideDuration]);
 
   const replaceWebsiteImage = useCallback(
     async ({
@@ -519,20 +859,15 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
       newUrl,
       thumbnailUrl,
     }: ReplaceWebsiteImageInput) => {
-      if (!isAdmin || !auth.currentUser) {
+      if (!isAdmin || !activeAdminProfile) {
         throw new Error('Administrator sign-in required.');
       }
 
-      const uid = auth.currentUser.uid;
+      const uid = activeAdminProfile.uid;
       const cleanNewUrl = clampString(newUrl, 600);
       const cleanThumbUrl = clampString(thumbnailUrl || cleanNewUrl, 600);
 
-      const slotRef = doc(db, 'image_slots', slotId);
-      const existingSlotSnap = await getDoc(slotRef);
-      const existingSlot = existingSlotSnap.exists()
-        ? (existingSlotSnap.data() as ImageSlotRecord)
-        : imageSlots[slotId];
-
+      const existingSlot = imageSlots[slotId];
       const oldUrl = clampString(
         existingSlot?.currentUrl || previousUrlFallback || '',
         600
@@ -547,149 +882,42 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
           ? [oldUrl, ...prevHistory.filter((u) => u !== oldUrl && u !== cleanNewUrl)].slice(0, 10)
           : prevHistory.slice(0, 10);
 
-      // Update underlying target collection record atomically/independently
-      try {
-        if (targetType === 'deity') {
-          const d =
-            deities.find((x) => x.id === targetId) ||
-            DEFAULT_DEITIES.find((x) => x.id === targetId);
-          if (d) {
-            await setDoc(doc(db, 'deities', targetId), {
-              id: d.id,
-              name: clampString(d.name, 120),
-              hindiName: clampString(d.hindiName, 120),
-              title: clampString(d.title, 140),
-              description: clampString(d.description, 1200),
-              mantra: clampString(d.mantra, 300),
-              aartiTiming: clampString(d.aartiTiming, 120),
-              specialDay: clampString(d.specialDay, 80),
-              imageUrl: clampString(cleanNewUrl, 500),
-              order: Number(d.order) || 1,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        } else if (targetType === 'setting') {
-          const nextHero =
-            targetId === 'heroImageUrl'
-              ? clampString(cleanNewUrl, 500)
-              : clampString(websiteSettings.heroImageUrl || HERO_BANNER_IMAGE, 500);
-          const nextAarti =
-            targetId === 'aartiBannerUrl'
-              ? clampString(cleanNewUrl, 500)
-              : clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500);
+      // 1. Always save permanently in backend state overlay (works identically for Admin 1 & Admin 2)
+      if (targetType === 'deity') {
+        await saveTempleMutation('upsertDeity', targetId, { imageUrl: clampString(cleanNewUrl, 500) }, true);
+      } else if (targetType === 'setting') {
+        const key = targetId === 'aartiBannerUrl' ? 'aartiBannerUrl' : 'heroImageUrl';
+        await saveTempleMutation('updateSettings', 'main', { [key]: clampString(cleanNewUrl, 500) }, true);
+      } else if (targetType === 'festival') {
+        const existingFest = festivals.find((x) => x.id === targetId);
+        await saveTempleMutation(
+          'upsertFestival',
+          targetId,
+          existingFest
+            ? { ...existingFest, imageUrl: clampString(cleanNewUrl, 500), isUpdateOnly: true }
+            : { imageUrl: clampString(cleanNewUrl, 500), isUpdateOnly: true },
+          true
+        );
+      } else if (targetType === 'gallery') {
+        await saveTempleMutation(
+          'upsertGalleryPhoto',
+          targetId,
+          { imageUrl: cleanNewUrl, thumbnailUrl: cleanThumbUrl, isUpdateOnly: true },
+          true
+        );
+      } else if (targetType === 'video') {
+        await saveTempleMutation(
+          'upsertGalleryVideo',
+          targetId,
+          { thumbnailUrl: cleanNewUrl, isUpdateOnly: true },
+          true
+        );
+      }
 
-          await setDoc(doc(db, 'website_settings', 'main'), {
-            templeName: clampString(websiteSettings.templeName, 120),
-            hindiName: clampString(websiteSettings.hindiName, 120),
-            tagline: clampString(websiteSettings.tagline, 200),
-            location: clampString(websiteSettings.location, 200),
-            welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-            welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-            aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-            darshanHours: clampString(websiteSettings.darshanHours, 200),
-            contactPerson: clampString(websiteSettings.contactPerson, 100),
-            mobile: clampString(websiteSettings.mobile, 30),
-            whatsapp: clampString(websiteSettings.whatsapp, 30),
-            liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-            liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-            heroImageUrl: nextHero,
-            aartiBannerUrl: nextAarti,
-            gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
-            updatedAt: serverTimestamp(),
-          });
-        } else if (targetType === 'festival') {
-          const festRef = doc(db, 'festivals', targetId);
-          const festSnap = await getDoc(festRef);
-          if (festSnap.exists()) {
-            await updateDoc(festRef, {
-              imageUrl: clampString(cleanNewUrl, 500),
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            const f =
-              festivals.find((x) => x.id === targetId) ||
-              DEFAULT_FESTIVALS.find((x) => x.id === targetId);
-            if (f) {
-              await setDoc(festRef, {
-                id: f.id,
-                title: clampString(f.title, 140),
-                hindiTitle: clampString(f.hindiTitle, 140),
-                date: clampString(f.date, 40),
-                time: clampString(f.time, 60),
-                category: clampString(f.category, 60),
-                description: clampString(f.description, 1000),
-                imageUrl: clampString(cleanNewUrl, 500),
-                isFeatured: Boolean(f.isFeatured),
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          }
-        } else if (targetType === 'gallery') {
-          const photoRef = doc(db, 'gallery', targetId);
-          const photoSnap = await getDoc(photoRef);
-          if (photoSnap.exists()) {
-            await updateDoc(photoRef, {
-              imageUrl: cleanNewUrl,
-              thumbnailUrl: cleanThumbUrl,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            const p =
-              galleryPhotos.find((x) => x.id === targetId) ||
-              DEFAULT_GALLERY_PHOTOS.find((x) => x.id === targetId);
-            if (p) {
-              await setDoc(photoRef, {
-                id: p.id,
-                title: clampString(p.title, 120),
-                album: clampString(p.album, 80),
-                caption: clampString(p.caption, 400),
-                imageUrl: cleanNewUrl,
-                thumbnailUrl: cleanThumbUrl,
-                sortOrder: typeof p.sortOrder === 'number' ? p.sortOrder : 1,
-                sourceDevice: clampString(p.sourceDevice || 'Temple Archive', 40),
-                status: p.status,
-                isSliderFeatured: Boolean(p.isSliderFeatured),
-                uploadedBy: uid,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          }
-        } else if (targetType === 'video') {
-          const vidRef = doc(db, 'videos', targetId);
-          const vidSnap = await getDoc(vidRef);
-          if (vidSnap.exists()) {
-            await updateDoc(vidRef, {
-              thumbnailUrl: cleanNewUrl,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            const v =
-              galleryVideos.find((x) => x.id === targetId) ||
-              DEFAULT_GALLERY_VIDEOS.find((x) => x.id === targetId);
-            if (v) {
-              await setDoc(vidRef, {
-                id: v.id,
-                title: clampString(v.title, 120),
-                album: clampString(v.album, 80),
-                description: clampString(v.description, 500),
-                videoUrl: clampString(v.videoUrl, 600),
-                youtubeUrl: clampString(v.youtubeUrl, 600),
-                thumbnailUrl: cleanNewUrl,
-                sortOrder: typeof v.sortOrder === 'number' ? v.sortOrder : 100,
-                loopPlayback: Boolean(v.loopPlayback),
-                status: v.status,
-                uploadedBy: uid,
-                createdAt: serverTimestamp(),
-                updatedAt: serverTimestamp(),
-              });
-            }
-          }
-        }
-
-        // Persist image_slots record for Restore Previous Image & Page Banner slots
-        await setDoc(slotRef, {
+      await saveTempleMutation(
+        'setImageSlot',
+        slotId,
+        {
           slotId,
           targetType,
           targetId,
@@ -698,33 +926,129 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
           previousUrl: oldUrl,
           historyUrls: nextHistory,
           updatedBy: uid,
-          updatedAt: serverTimestamp(),
-        });
+        },
+        true
+      );
 
-        await refreshPublicData();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `image_slots/${slotId}`);
+      // 2. Also sync to Firestore when logged in as Firebase Admin 1
+      if (isFirebasePrimaryAdmin && auth.currentUser) {
+        try {
+          const slotRef = doc(db, 'image_slots', slotId);
+          if (targetType === 'deity') {
+            const d =
+              deities.find((x) => x.id === targetId) ||
+              DEFAULT_DEITIES.find((x) => x.id === targetId);
+            if (d) {
+              await setDoc(doc(db, 'deities', targetId), {
+                id: d.id,
+                name: clampString(d.name, 120),
+                hindiName: clampString(d.hindiName, 120),
+                title: clampString(d.title, 140),
+                description: clampString(d.description, 1200),
+                mantra: clampString(d.mantra, 300),
+                aartiTiming: clampString(d.aartiTiming, 120),
+                specialDay: clampString(d.specialDay, 80),
+                imageUrl: clampString(cleanNewUrl, 500),
+                order: Number(d.order) || 1,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } else if (targetType === 'setting') {
+            const nextHero =
+              targetId === 'heroImageUrl'
+                ? clampString(cleanNewUrl, 500)
+                : clampString(websiteSettings.heroImageUrl || HERO_BANNER_IMAGE, 500);
+            const nextAarti =
+              targetId === 'aartiBannerUrl'
+                ? clampString(cleanNewUrl, 500)
+                : clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500);
+
+            await setDoc(doc(db, 'website_settings', 'main'), {
+              templeName: clampString(websiteSettings.templeName, 120),
+              hindiName: clampString(websiteSettings.hindiName, 120),
+              tagline: clampString(websiteSettings.tagline, 200),
+              location: clampString(websiteSettings.location, 200),
+              welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
+              welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
+              aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
+              darshanHours: clampString(websiteSettings.darshanHours, 200),
+              contactPerson: clampString(websiteSettings.contactPerson, 100),
+              mobile: clampString(websiteSettings.mobile, 30),
+              whatsapp: clampString(websiteSettings.whatsapp, 30),
+              liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
+              liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
+              heroImageUrl: nextHero,
+              aartiBannerUrl: nextAarti,
+              gallerySlideDuration: websiteSettings.gallerySlideDuration || 6,
+              updatedAt: serverTimestamp(),
+            });
+          } else if (targetType === 'festival') {
+            const festRef = doc(db, 'festivals', targetId);
+            const festSnap = await getDoc(festRef);
+            if (festSnap.exists()) {
+              await updateDoc(festRef, {
+                imageUrl: clampString(cleanNewUrl, 500),
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } else if (targetType === 'gallery') {
+            const photoRef = doc(db, 'gallery', targetId);
+            const photoSnap = await getDoc(photoRef);
+            if (photoSnap.exists()) {
+              await updateDoc(photoRef, {
+                imageUrl: cleanNewUrl,
+                thumbnailUrl: cleanThumbUrl,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          } else if (targetType === 'video') {
+            const vidRef = doc(db, 'videos', targetId);
+            const vidSnap = await getDoc(vidRef);
+            if (vidSnap.exists()) {
+              await updateDoc(vidRef, {
+                thumbnailUrl: cleanNewUrl,
+                updatedAt: serverTimestamp(),
+              });
+            }
+          }
+
+          await setDoc(slotRef, {
+            slotId,
+            targetType,
+            targetId,
+            label: clampString(label, 140),
+            currentUrl: cleanNewUrl,
+            previousUrl: oldUrl,
+            historyUrls: nextHistory,
+            updatedBy: uid,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Backend persistent state already succeeded; never fail Admin 1 update on transient Firestore error
+        }
       }
+
+      await refreshPublicData();
     },
     [
+      activeAdminProfile,
       deities,
       festivals,
-      galleryPhotos,
-      galleryVideos,
       imageSlots,
       isAdmin,
+      isFirebasePrimaryAdmin,
       refreshPublicData,
+      saveTempleMutation,
       websiteSettings,
     ]
   );
 
   const restorePreviousWebsiteImage = useCallback(
     async (slotId: string, overrideUrl?: string) => {
-      if (!isAdmin || !auth.currentUser) {
+      if (!isAdmin) {
         throw new Error('Administrator sign-in required.');
       }
-      const slotSnap = await getDoc(doc(db, 'image_slots', slotId));
-      const slot = slotSnap.exists() ? (slotSnap.data() as ImageSlotRecord) : imageSlots[slotId];
+      const slot = imageSlots[slotId];
       if (!slot) {
         throw new Error('No previous image version retained for this slot.');
       }
@@ -746,7 +1070,19 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     [imageSlots, isAdmin, replaceWebsiteImage]
   );
 
-  const isSuperAdmin = adminRole === 'primary_admin' || adminRole === 'secondary_admin';
+  const deleteWebsiteImageSlot = useCallback(
+    async (slotId: string) => {
+      if (!isAdmin) {
+        throw new Error('Administrator sign-in required.');
+      }
+      await saveTempleMutation('deleteImageSlot', slotId, {}, true);
+      if (isFirebasePrimaryAdmin && auth.currentUser) {
+        await deleteDoc(doc(db, 'image_slots', slotId)).catch(() => {});
+      }
+      await refreshPublicData();
+    },
+    [isAdmin, isFirebasePrimaryAdmin, refreshPublicData, saveTempleMutation]
+  );
 
   return (
     <TempleContext.Provider
@@ -755,9 +1091,14 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         setLanguage,
         authReady,
         user,
+        otpAdmin,
+        activeAdminProfile,
         isAdmin,
         adminRole,
         isSuperAdmin,
+        isDevoteeUser,
+        authRejectionError,
+        clearAuthRejectionError,
         loadingData,
         websiteSettings,
         deities,
@@ -773,10 +1114,16 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
         openDonationModal,
         closeDonationModal,
         refreshAdminStatus,
+        loginWithOtpSession,
+        logoutAll,
+        updateAdminAccountProfile,
+        saveTempleMutation,
+        getAdminRequestHeaders,
         refreshPublicData,
         seedInitialTempleContent,
         replaceWebsiteImage,
         restorePreviousWebsiteImage,
+        deleteWebsiteImageSlot,
       }}
     >
       {children}

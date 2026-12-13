@@ -12,9 +12,9 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { db } from '../firebase';
+import { auth, db, isAuthorizedAdminEmail } from '../firebase';
 import { useTemple } from '../context/TempleContext';
-import { AdminAccessRequestBox } from '../components/AdminAccessRequestBox';
+import { AdminLoginBox } from '../components/AdminLoginBox';
 import { AdminImageControl } from '../components/AdminImageControl';
 import { AartiItem, AartiPeriod, StreamType } from '../types';
 import { clampString, isValidSafeUrl, toYoutubeEmbedUrl } from '../utils/templeUtils';
@@ -34,8 +34,11 @@ export function OnlineAartiPage() {
     websiteSettings,
     imageSlots,
     isAdmin,
+    saveTempleMutation,
     refreshPublicData,
   } = useTemple();
+
+  const isFirebaseAdmin = Boolean(auth.currentUser && isAuthorizedAdminEmail(auth.currentUser.email));
 
   const aartiStandbyBanner =
     imageSlots['page-aarti-banner']?.currentUrl ||
@@ -134,8 +137,8 @@ export function OnlineAartiPage() {
       setUploadErr(
         t(
           language,
-          'Please sign in with an authorized Admin or approved Gmail account first to save the Aarti video.',
-          'आरती वीडियो सहेजने के लिए पहले अधिकृत एडमिन या अनुमोदित जीमेल खाते से साइन इन करें।'
+          'Please sign in with the authorized Admin account (mail2monesh@gmail.com) first.',
+          'आरती वीडियो सहेजने के लिए पहले अधिकृत एडमिन खाते (mail2monesh@gmail.com) से साइन इन करें।'
         )
       );
       return;
@@ -177,7 +180,7 @@ export function OnlineAartiPage() {
         ? 'recorded_video'
         : 'youtube_live';
 
-      const updatedPayload = {
+      const updatedFields = {
         id: uploadTargetAarti.id,
         name: clampString(uploadTargetAarti.name, 120),
         hindiName: clampString(uploadTargetAarti.hindiName || '', 120),
@@ -192,10 +195,15 @@ export function OnlineAartiPage() {
           typeof uploadTargetAarti.order === 'number' && uploadTargetAarti.order >= 1
             ? Math.min(100, uploadTargetAarti.order)
             : 1,
-        updatedAt: serverTimestamp(),
       };
 
-      await setDoc(doc(db, 'aarti', uploadTargetAarti.id), updatedPayload);
+      await saveTempleMutation('upsertAarti', uploadTargetAarti.id, updatedFields, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+          ...updatedFields,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
 
       setSelectedAarti({
@@ -232,14 +240,14 @@ export function OnlineAartiPage() {
     setUploadingVideo(true);
     setUploadErr('');
     try {
-      await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+      const clearedFields = {
         id: uploadTargetAarti.id,
         name: clampString(uploadTargetAarti.name, 120),
         hindiName: clampString(uploadTargetAarti.hindiName || '', 120),
         period: uploadTargetAarti.period,
         timing: clampString(uploadTargetAarti.timing, 80),
         description: clampString(uploadTargetAarti.description || '', 600),
-        streamType: 'recorded_video',
+        streamType: 'recorded_video' as StreamType,
         youtubeUrl: '',
         recordedVideoUrl: '',
         isLiveNow: false,
@@ -247,8 +255,14 @@ export function OnlineAartiPage() {
           typeof uploadTargetAarti.order === 'number' && uploadTargetAarti.order >= 1
             ? Math.min(100, uploadTargetAarti.order)
             : 1,
-        updatedAt: serverTimestamp(),
-      });
+      };
+      await saveTempleMutation('upsertAarti', uploadTargetAarti.id, clearedFields, true);
+      if (isFirebaseAdmin) {
+        await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+          ...clearedFields,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await refreshPublicData();
       setYoutubeInput('');
       setUploadSuccess(
@@ -350,41 +364,49 @@ export function OnlineAartiPage() {
                       {isHi ? featuredAarti.hindiName || featuredAarti.name : featuredAarti.name}
                     </h2>
                     <p className="mt-2 text-xs sm:text-sm text-[#E8D5A7] max-w-md">
-                      {t(
-                        language,
-                        `Scheduled Daily: ${featuredAarti.timing}. Use the Video Upload Option Block below to upload an Aarti video or link YouTube Live.`,
-                        `दैनिक समय: ${featuredHi?.timing || featuredAarti.timing}। नीचे वीडियो अपलोड विकल्प ब्लॉक से आरती वीडियो या यूट्यूब लाइव जोड़ें।`
-                      )}
+                      {isAdmin
+                        ? t(
+                            language,
+                            `Scheduled Daily: ${featuredAarti.timing}. Use the Video Upload Option Block below to upload an Aarti video or link YouTube Live.`,
+                            `दैनिक समय: ${featuredHi?.timing || featuredAarti.timing}। नीचे वीडियो अपलोड विकल्प ब्लॉक से आरती वीडियो या यूट्यूब लाइव जोड़ें।`
+                          )
+                        : t(
+                            language,
+                            `Scheduled Daily: ${featuredAarti.timing}. Live Aarti stream and sacred recordings will appear here during darshan hours.`,
+                            `दैनिक समय: ${featuredHi?.timing || featuredAarti.timing}। आरती प्रसारण एवं रिकॉर्डिंग दर्शन समय पर यहाँ उपलब्ध होंगी।`
+                          )}
                     </p>
                   </div>
                 </div>
               )}
             </div>
 
-            {/* Player Photo + Video Upload Controls */}
-            <div className="bg-[#2B070D] border-t border-[#C59B38]/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
-              <button
-                type="button"
-                onClick={() => openVideoUploadModal(featuredAarti)}
-                className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>
-                  {t(
-                    language,
-                    `Upload / Change Aarti Video (${featuredAarti.name})`,
-                    `आरती वीडियो अपलोड / बदलें (${featuredAarti.hindiName || featuredAarti.name})`
-                  )}
+            {/* Player Photo + Video Upload Controls (Admin Only) */}
+            {isAdmin && (
+              <div className="bg-[#2B070D] border-t border-[#C59B38]/40 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => openVideoUploadModal(featuredAarti)}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+                >
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>
+                    {t(
+                      language,
+                      `Upload / Change Aarti Video (${featuredAarti.name})`,
+                      `आरती वीडियो अपलोड / बदलें (${featuredAarti.hindiName || featuredAarti.name})`
+                    )}
+                  </span>
+                </button>
+                <span className="text-[11px] text-[#E8D5A7]/80">
+                  {hasRecordedVideo
+                    ? t(language, 'Uploaded Video Ready', 'अपलोड वीडियो उपलब्ध')
+                    : ytEmbed
+                    ? t(language, 'YouTube Stream Linked', 'यूट्यूब स्ट्रीम संलग्न')
+                    : t(language, 'Standby Poster Active', 'स्टैंडबाय पोस्टर')}
                 </span>
-              </button>
-              <span className="text-[11px] text-[#E8D5A7]/80">
-                {hasRecordedVideo
-                  ? t(language, 'Uploaded Video Ready', 'अपलोड वीडियो उपलब्ध')
-                  : ytEmbed
-                  ? t(language, 'YouTube Stream Linked', 'यूट्यूब स्ट्रीम संलग्न')
-                  : t(language, 'Standby Poster Active', 'स्टैंडबाय पोस्टर')}
-              </span>
-            </div>
+              </div>
+            )}
 
             <AdminImageControl
               slotId="page-aarti-banner"
@@ -430,14 +452,16 @@ export function OnlineAartiPage() {
               <p>
                 {t(language, 'Section', 'विभाग')}: {periodLabel(featuredAarti.period)}
               </p>
-              <button
-                type="button"
-                onClick={() => openVideoUploadModal(featuredAarti)}
-                className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
-              >
-                <Film className="w-3.5 h-3.5" />
-                <span>{t(language, 'Upload Video for This Aarti', 'इस आरती हेतु वीडियो अपलोड करें')}</span>
-              </button>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => openVideoUploadModal(featuredAarti)}
+                  className="mt-3 w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+                >
+                  <Film className="w-3.5 h-3.5" />
+                  <span>{t(language, 'Upload Video for This Aarti', 'इस आरती हेतु वीडियो अपलोड करें')}</span>
+                </button>
+              )}
             </div>
           </div>
         </section>
@@ -455,11 +479,17 @@ export function OnlineAartiPage() {
               )}
             </h2>
             <p className="text-xs text-[#6E493E] mt-1">
-              {t(
-                language,
-                'Select any Aarti below to watch or upload an MP4/WEBM Aarti video directly.',
-                'नीचे किसी भी आरती को देखने या उसका वीडियो अपलोड करने के लिए विकल्प चुनें।'
-              )}
+              {isAdmin
+                ? t(
+                    language,
+                    'Select any Aarti below to watch or upload an MP4/WEBM Aarti video directly.',
+                    'नीचे किसी भी आरती को देखने या उसका वीडियो अपलोड करने के लिए विकल्प चुनें।'
+                  )
+                : t(
+                    language,
+                    'Select any Aarti below to view timings and watch the Aarti player.',
+                    'आरती का समय देखने एवं प्लेयर खोलने के लिए नीचे से आरती चुनें।'
+                  )}
             </p>
           </div>
         </div>
@@ -510,32 +540,34 @@ export function OnlineAartiPage() {
                     <span>{t(language, 'Open Aarti Player', 'आरती प्लेयर खोलें')}</span>
                   </button>
 
-                  {/* Video Upload Option Block on every Aarti Card */}
-                  <div className="bg-[#FBF7EE] border border-[#C59B38]/45 p-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-[#5C3A31]">
-                      <span className="font-semibold uppercase tracking-wider text-[#8C2D19] flex items-center gap-1">
-                        <Film className="w-3 h-3" />
-                        <span>{t(language, 'Video Upload Option', 'वीडियो अपलोड विकल्प')}</span>
-                      </span>
-                      <span className="truncate">
-                        {itemHasVideo
-                          ? t(language, 'Video Linked', 'वीडियो संलग्न')
-                          : t(language, 'No Video Yet', 'वीडियो उपलब्ध नहीं')}
-                      </span>
+                  {/* Video Upload Option Block (Admin Only) */}
+                  {isAdmin && (
+                    <div className="bg-[#FBF7EE] border border-[#C59B38]/45 p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-[#5C3A31]">
+                        <span className="font-semibold uppercase tracking-wider text-[#8C2D19] flex items-center gap-1">
+                          <Film className="w-3 h-3" />
+                          <span>{t(language, 'Video Upload Option', 'वीडियो अपलोड विकल्प')}</span>
+                        </span>
+                        <span className="truncate">
+                          {itemHasVideo
+                            ? t(language, 'Video Linked', 'वीडियो संलग्न')
+                            : t(language, 'No Video Yet', 'वीडियो उपलब्ध नहीं')}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => openVideoUploadModal(item)}
+                        className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {itemHasVideo
+                            ? t(language, 'Change / Upload Video', 'वीडियो बदलें / अपलोड करें')
+                            : t(language, 'Browse & Upload Video', 'वीडियो चुनें / अपलोड करें')}
+                        </span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => openVideoUploadModal(item)}
-                      className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>
-                        {itemHasVideo
-                          ? t(language, 'Change / Upload Video', 'वीडियो बदलें / अपलोड करें')
-                          : t(language, 'Browse & Upload Video', 'वीडियो चुनें / अपलोड करें')}
-                      </span>
-                    </button>
-                  </div>
+                  )}
                 </div>
               </div>
             );
@@ -543,8 +575,8 @@ export function OnlineAartiPage() {
         </div>
       </section>
 
-      {/* Inline Aarti Video Upload Modal */}
-      {uploadTargetAarti && (
+      {/* Inline Aarti Video Upload Modal (Admin Only) */}
+      {isAdmin && uploadTargetAarti && (
         <div
           className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4 overflow-y-auto"
           role="dialog"
@@ -578,7 +610,7 @@ export function OnlineAartiPage() {
             </div>
 
             <form onSubmit={handleSaveAartiVideo} className="p-5 sm:p-6 space-y-5">
-              {!isAdmin && <AdminAccessRequestBox compact />}
+              {!isAdmin && <AdminLoginBox compact />}
 
               {uploadErr && (
                 <div className="bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-3.5 py-2.5 text-xs font-medium">

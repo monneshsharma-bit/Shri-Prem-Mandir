@@ -65,6 +65,7 @@ export interface GalleryPhoto {
   sortOrder?: number;
   fileSize?: number;
   mimeType?: string;
+  fileHash?: string;
   sourceDevice: string;
   status: MediaStatus;
   isSliderFeatured: boolean;
@@ -183,29 +184,16 @@ export interface ImageSlotRecord {
   updatedAt?: unknown;
 }
 
-export type AdminRole = 'primary_admin' | 'secondary_admin' | 'media_uploader';
+export type AdminRole = 'primary_admin' | 'secondary_admin';
 
-export interface AdminEmailRecord {
-  emailKey: string;
-  email: string;
-  role: AdminRole;
-  displayName?: string;
-  grantedBy: string;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
-export type AccessRequestStatus = 'pending' | 'approved' | 'rejected';
-
-export interface AdminAccessRequest {
-  requestId: string;
+export interface AdminProfileSession {
   uid: string;
   email: string;
   displayName: string;
-  message: string;
-  requestedRole: 'media_uploader' | 'admin';
-  status: AccessRequestStatus;
-  reviewedBy: string;
-  createdAt?: unknown;
-  updatedAt?: unknown;
+  photoURL: string;
+  mobile: string;
+  role: AdminRole;
+  authMethod: 'firebase' | 'mobile_otp';
+  hasPasswordProvider?: boolean;
+  hasGoogleProvider?: boolean;
 }

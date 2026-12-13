@@ -125,6 +125,15 @@ export function ContactPage() {
                 {t(language, 'Mobile', 'मोबाइल')}:{' '}
                 <span className="font-semibold text-[#F6DF9B]">{websiteSettings.mobile}</span>
               </p>
+              <p>
+                {t(language, 'Email', 'ईमेल')}:{' '}
+                <a
+                  href="mailto:maneshsharma934@gmail.com"
+                  className="font-semibold text-[#F6DF9B] hover:underline break-all"
+                >
+                  maneshsharma934@gmail.com
+                </a>
+              </p>
               <p className="font-mono-nums">
                 {t(language, 'WhatsApp', 'व्हाट्सएप')}:{' '}
                 <span className="font-semibold text-[#F6DF9B]">{websiteSettings.whatsapp}</span>

@@ -11,7 +11,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { CheckCircle2, Calendar, QrCode, Sparkles } from 'lucide-react';
-import { auth, db, handleFirestoreError, OperationType, signInWithGoogle } from '../firebase';
+import { auth, db, formatFirebaseAuthError, handleFirestoreError, OperationType, signInWithGoogle } from '../firebase';
 import { useTemple } from '../context/TempleContext';
 import { MANISH_SHARMA_UPI_QR } from '../components/UpiDonationModal';
 import { POOJA_CATALOG } from '../data/templeDefaults';
@@ -40,6 +40,7 @@ export function OnlinePoojaPage() {
 
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+  const [authErrorMsg, setAuthErrorMsg] = useState('');
   const [confirmedBooking, setConfirmedBooking] = useState<PoojaBooking | null>(null);
   const [myBookings, setMyBookings] = useState<PoojaBooking[]>([]);
 
@@ -473,6 +474,21 @@ export function OnlinePoojaPage() {
                 </p>
               </div>
             </button>
+
+            <div className="pt-1 text-xs text-[#E8D5A7]/90 space-y-0.5">
+              <p className="font-mono-nums">
+                {t(language, 'Mobile', 'मोबाइल')}: {websiteSettings.mobile}
+              </p>
+              <p>
+                {t(language, 'Email', 'ईमेल')}:{' '}
+                <a
+                  href="mailto:maneshsharma934@gmail.com"
+                  className="text-[#F6DF9B] hover:underline break-all"
+                >
+                  maneshsharma934@gmail.com
+                </a>
+              </p>
+            </div>
           </div>
 
           <div className="bg-white border border-[#C59B38]/35 p-6 space-y-4">
@@ -492,9 +508,21 @@ export function OnlinePoojaPage() {
                     'अपनी पुरानी पूजा बुकिंग की स्थिति देखने के लिए गूगल से साइन इन करें।'
                   )}
                 </p>
+                {authErrorMsg && (
+                  <p className="text-[11px] text-[#991B1B] bg-[#FEE2E2] border border-[#F87171] px-2.5 py-2">
+                    {authErrorMsg}
+                  </p>
+                )}
                 <button
                   type="button"
-                  onClick={() => signInWithGoogle()}
+                  onClick={async () => {
+                    setAuthErrorMsg('');
+                    try {
+                      await signInWithGoogle();
+                    } catch (err) {
+                      setAuthErrorMsg(formatFirebaseAuthError(err, language));
+                    }
+                  }}
                   className="w-full px-4 py-2 border border-[#4A0E17] text-[#4A0E17] text-xs font-semibold hover:bg-[#F3EAD8]"
                 >
                   {t(language, 'Sign In to View Bookings', 'बुकिंग देखने हेतु साइन इन करें')}

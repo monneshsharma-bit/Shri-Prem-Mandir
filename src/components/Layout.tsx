@@ -1,13 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, NavLink, useLocation } from 'react-router-dom';
-import { Menu, Phone, X, ChevronDown, MapPin, Globe, Check } from 'lucide-react';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
+import {
+  Check,
+  ChevronDown,
+  Globe,
+  KeyRound,
+  LayoutDashboard,
+  LogIn,
+  LogOut,
+  MapPin,
+  Menu,
+  Phone,
+  Settings,
+  User as UserIcon,
+  X,
+} from 'lucide-react';
 import { useTemple } from '../context/TempleContext';
 import { LedFootfallCounter } from './LedFootfallCounter';
 import { UpiDonationModal } from './UpiDonationModal';
 import { DEFAULT_SETTINGS_HI, NAV_LABELS, t } from '../data/translations';
 import { DEFAULT_WEBSITE_SETTINGS } from '../data/templeDefaults';
 
-const ALL_ROUTE_PATHS = [
+const PUBLIC_ROUTE_PATHS = [
   '/',
   '/about',
   '/deities',
@@ -19,28 +33,48 @@ const ALL_ROUTE_PATHS = [
   '/donate',
   '/festivals',
   '/contact',
-  '/admin',
 ];
 
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { language, setLanguage, websiteSettings, visitorSummary, openDonationModal } =
-    useTemple();
+  const {
+    language,
+    setLanguage,
+    isAdmin,
+    activeAdminProfile,
+    logoutAll,
+    websiteSettings,
+    visitorSummary,
+    openDonationModal,
+  } = useTemple();
+
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [langMenuOpen, setLangMenuOpen] = useState(false);
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false);
+
   const langMenuRef = useRef<HTMLDivElement>(null);
+  const profileMenuRef = useRef<HTMLDivElement>(null);
   const location = useLocation();
+  const navigate = useNavigate();
+
+  const routePaths = isAdmin
+    ? [...PUBLIC_ROUTE_PATHS, '/admin', '/account']
+    : [...PUBLIC_ROUTE_PATHS, '/login'];
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (langMenuRef.current && !langMenuRef.current.contains(e.target as Node)) {
         setLangMenuOpen(false);
       }
+      if (profileMenuRef.current && !profileMenuRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false);
+      }
     };
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setLangMenuOpen(false);
         setMoreMenuOpen(false);
+        setProfileMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
@@ -78,6 +112,26 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const navLabel = (path: string) =>
     language === 'hi' ? NAV_LABELS[path]?.hi || path : NAV_LABELS[path]?.en || path;
 
+  const profileName =
+    activeAdminProfile?.displayName ||
+    (activeAdminProfile?.role === 'secondary_admin' ? 'Manish Sharma' : 'Monesh Sharma');
+  const profileInitials =
+    profileName
+      .trim()
+      .split(/\s+/)
+      .map((part) => part[0]?.toUpperCase() || '')
+      .slice(0, 2)
+      .join('') || 'MS';
+
+  const handleLogout = async () => {
+    setProfileMenuOpen(false);
+    setDrawerOpen(false);
+    await logoutAll();
+    if (location.pathname === '/admin' || location.pathname === '/account') {
+      navigate('/login', { replace: true });
+    }
+  };
+
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     `whitespace-nowrap shrink-0 text-sm font-medium transition-colors pb-0.5 ${
       isActive
@@ -89,7 +143,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
     <div className="min-h-screen flex flex-col bg-[#FBF7EE] text-[#2A0A10]">
       {/* Top Navigation Bar */}
       <header className="sticky top-0 z-40 bg-[#3B0A12] border-b border-[#C59B38]/30">
-        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-6">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-5">
           {/* Zone 1: Single-line Brand Wordmark */}
           <Link
             to="/"
@@ -97,6 +151,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               setDrawerOpen(false);
               setMoreMenuOpen(false);
               setLangMenuOpen(false);
+              setProfileMenuOpen(false);
             }}
             className={`text-lg sm:text-xl font-bold tracking-wide text-[#F6DF9B] whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-[#C59B38] ${
               language === 'hi' ? 'font-hindi' : 'font-display'
@@ -125,6 +180,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 onClick={() => {
                   setMoreMenuOpen((prev) => !prev);
                   setLangMenuOpen(false);
+                  setProfileMenuOpen(false);
                 }}
                 className="flex items-center gap-1 whitespace-nowrap shrink-0 text-sm font-medium text-[#FBF7EE]/85 hover:text-[#F6DF9B] transition-colors py-1"
                 aria-expanded={moreMenuOpen}
@@ -137,7 +193,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
                   className="absolute right-0 mt-3 w-56 bg-[#2B070D] border border-[#C59B38]/35 shadow-xl py-2 z-50"
                   onMouseLeave={() => setMoreMenuOpen(false)}
                 >
-                  {ALL_ROUTE_PATHS.map((path) => (
+                  {routePaths.map((path) => (
                     <Link
                       key={path}
                       to={path}
@@ -156,8 +212,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
             </div>
           </nav>
 
-          {/* Zone 3: Top-Right Donation Action + Language Switcher Dropdown + Mobile Drawer */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {/* Zone 3: Top-Right Donation Action + Language Switcher + Admin Profile Dropdown / Login */}
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => openDonationModal()}
@@ -166,21 +222,22 @@ export function Layout({ children }: { children: React.ReactNode }) {
               {navLabel('/donate')}
             </button>
 
-            {/* Top-Right Corner Language Switcher with Separate Hindi & English Options */}
+            {/* Top-Right Language Switcher */}
             <div className="relative" ref={langMenuRef}>
               <button
                 type="button"
                 onClick={() => {
                   setLangMenuOpen((prev) => !prev);
                   setMoreMenuOpen(false);
+                  setProfileMenuOpen(false);
                 }}
                 aria-expanded={langMenuOpen}
                 aria-haspopup="menu"
                 aria-label={t(language, 'Select Website Language', 'वेबसाइट भाषा चुनें')}
-                className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#C59B38]/60 bg-[#2B070D] hover:bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold whitespace-nowrap transition-colors"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 border border-[#C59B38]/60 bg-[#2B070D] hover:bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold whitespace-nowrap transition-colors"
               >
                 <Globe className="w-3.5 h-3.5 text-[#C59B38]" />
-                <span>{language === 'hi' ? 'हिन्दी' : 'English'}</span>
+                <span className="hidden xs:inline">{language === 'hi' ? 'हिन्दी' : 'English'}</span>
                 <ChevronDown className="w-3.5 h-3.5" />
               </button>
 
@@ -226,6 +283,118 @@ export function Layout({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
+            {/* Top-Right Profile Avatar Icon & Account Menu (when Admin logged in) OR Login Link */}
+            {isAdmin && activeAdminProfile ? (
+              <div className="relative" ref={profileMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setProfileMenuOpen((prev) => !prev);
+                    setLangMenuOpen(false);
+                    setMoreMenuOpen(false);
+                  }}
+                  aria-expanded={profileMenuOpen}
+                  aria-haspopup="menu"
+                  aria-label={t(language, 'Admin Account Menu', 'एडमिन खाता मेनू')}
+                  className="inline-flex items-center gap-2 pl-1.5 pr-2.5 py-1 border border-[#C59B38]/70 bg-[#2B070D] hover:bg-[#4A0E17] text-[#F6DF9B] rounded-full transition-colors"
+                >
+                  <span className="w-7 h-7 rounded-full bg-[#E66C14] text-white text-xs font-bold flex items-center justify-center overflow-hidden border border-[#F6DF9B]/50 shrink-0">
+                    {activeAdminProfile.photoURL ? (
+                      <img
+                        src={activeAdminProfile.photoURL}
+                        alt={profileName}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <span>{profileInitials}</span>
+                    )}
+                  </span>
+                  <span className="hidden md:inline text-xs font-semibold max-w-[115px] truncate">
+                    {profileName}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[#C59B38]" />
+                </button>
+
+                {profileMenuOpen && (
+                  <div
+                    role="menu"
+                    aria-label="User profile options"
+                    className="absolute right-0 mt-2 w-60 bg-[#2B070D] border border-[#C59B38]/65 shadow-2xl py-2 z-50 text-xs"
+                  >
+                    <div className="px-4 py-2.5 border-b border-[#C59B38]/25">
+                      <p className="font-semibold text-[#F6DF9B] truncate">{profileName}</p>
+                      <p className="text-[11px] text-[#E8D5A7]/80 font-mono-nums truncate">
+                        {activeAdminProfile.email}
+                      </p>
+                    </div>
+
+                    <Link
+                      to="/account"
+                      role="menuitem"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="flex items-center gap-2.5 px-4 py-2.5 text-[#FBF7EE]/90 hover:bg-[#4A0E17] hover:text-[#F6DF9B]"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-[#C59B38]" />
+                      <span>{t(language, 'Account Settings', 'खाता सेटिंग्स')}</span>
+                    </Link>
+
+                    <Link
+                      to="/account#password"
+                      role="menuitem"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="flex items-center gap-2.5 px-4 py-2.5 text-[#FBF7EE]/90 hover:bg-[#4A0E17] hover:text-[#F6DF9B]"
+                    >
+                      <KeyRound className="w-3.5 h-3.5 text-[#C59B38]" />
+                      <span>
+                        {activeAdminProfile.authMethod === 'mobile_otp'
+                          ? t(language, 'Mobile OTP Security', 'मोबाइल OTP सुरक्षा')
+                          : t(language, 'Change Password', 'पासवर्ड बदलें')}
+                      </span>
+                    </Link>
+
+                    <Link
+                      to="/account#profile"
+                      role="menuitem"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="flex items-center gap-2.5 px-4 py-2.5 text-[#FBF7EE]/90 hover:bg-[#4A0E17] hover:text-[#F6DF9B]"
+                    >
+                      <UserIcon className="w-3.5 h-3.5 text-[#C59B38]" />
+                      <span>{t(language, 'Profile Information', 'प्रोफ़ाइल जानकारी')}</span>
+                    </Link>
+
+                    <Link
+                      to="/admin"
+                      role="menuitem"
+                      onClick={() => setProfileMenuOpen(false)}
+                      className="flex items-center gap-2.5 px-4 py-2.5 text-[#FBF7EE]/90 hover:bg-[#4A0E17] hover:text-[#F6DF9B] border-t border-[#C59B38]/20"
+                    >
+                      <LayoutDashboard className="w-3.5 h-3.5 text-[#E66C14]" />
+                      <span>{t(language, 'Admin Dashboard', 'एडमिन डैशबोर्ड')}</span>
+                    </Link>
+
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={handleLogout}
+                      className="w-full flex items-center gap-2.5 px-4 py-2.5 text-left text-[#FCA5A5] hover:bg-[#4A0E17] hover:text-white border-t border-[#C59B38]/25 font-semibold"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>{t(language, 'Log Out', 'लॉग आउट')}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1.5 px-3 py-2 border border-[#C59B38]/60 bg-[#2B070D] hover:bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold whitespace-nowrap transition-colors"
+              >
+                <LogIn className="w-3.5 h-3.5 text-[#E66C14]" />
+                <span className="hidden sm:inline">{t(language, 'Admin Login', 'एडमिन लॉगिन')}</span>
+              </Link>
+            )}
+
             <button
               type="button"
               onClick={() => setDrawerOpen((prev) => !prev)}
@@ -239,9 +408,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         {/* Mobile Full Navigation Drawer */}
         {drawerOpen && (
-          <div className="lg:hidden bg-[#2B070D] border-t border-[#C59B38]/25 px-4 py-4">
+          <div className="lg:hidden bg-[#2B070D] border-t border-[#C59B38]/25 px-4 py-4 space-y-3">
             <div className="grid grid-cols-2 gap-2">
-              {ALL_ROUTE_PATHS.map((path) => (
+              {routePaths.map((path) => (
                 <Link
                   key={path}
                   to={path}
@@ -256,6 +425,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 </Link>
               ))}
             </div>
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full py-2.5 bg-[#4A0E17] border border-[#C59B38]/40 text-[#FCA5A5] text-xs font-semibold flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t(language, 'Log Out', 'लॉग आउट')}</span>
+              </button>
+            )}
           </div>
         )}
       </header>
@@ -311,7 +490,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <li><Link to="/donate" className="hover:text-[#F6DF9B]">{navLabel('/donate')}</Link></li>
                 <li><Link to="/festivals" className="hover:text-[#F6DF9B]">{navLabel('/festivals')}</Link></li>
                 <li><Link to="/contact" className="hover:text-[#F6DF9B]">{navLabel('/contact')}</Link></li>
-                <li><Link to="/admin" className="hover:text-[#F6DF9B]">{navLabel('/admin')}</Link></li>
+                <li>
+                  <Link to={isAdmin ? '/admin' : '/login'} className="hover:text-[#F6DF9B]">
+                    {isAdmin ? navLabel('/admin') : navLabel('/login')}
+                  </Link>
+                </li>
               </ul>
             </div>
 
@@ -324,6 +507,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
                 <p className="text-sm font-semibold text-[#F6DF9B]">{displayContactPerson}</p>
                 <p className="text-sm text-[#FBF7EE]/90 font-mono-nums">
                   {t(language, 'Mobile', 'मोबाइल')}: {websiteSettings.mobile}
+                </p>
+                <p className="text-sm text-[#FBF7EE]/90">
+                  {t(language, 'Email', 'ईमेल')}:{' '}
+                  <a
+                    href="mailto:maneshsharma934@gmail.com"
+                    className="text-[#F6DF9B] hover:underline break-all"
+                  >
+                    maneshsharma934@gmail.com
+                  </a>
                 </p>
                 <p className="text-sm text-[#FBF7EE]/90 font-mono-nums">
                   {t(language, 'WhatsApp', 'व्हाट्सएप')}: {websiteSettings.whatsapp}
@@ -361,6 +553,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
               © {new Date().getFullYear()} {displayTempleName} · {displayLocation}
             </p>
             <p>{t(language, 'Jai Shri Ram · Har Har Mahadev', 'जय श्री राम · हर हर महादेव')}</p>
+          </div>
+          <div className="pt-4 mt-4 border-t border-[#C59B38]/15 flex justify-end pr-16 xl:pr-0">
+            <p className="text-xs italic tracking-wide text-[#C59B38]/90 font-medium text-right">
+              Developed by Mr. Monesh Sharma
+            </p>
           </div>
         </div>
       </footer>

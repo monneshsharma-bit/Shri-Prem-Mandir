@@ -455,7 +455,12 @@ export function AdminImageControl({
           }`}
         >
           <Upload className="w-3.5 h-3.5 shrink-0" />
-          <span>{buttonLabel || t(language, 'Browse / Change Photo', 'फ़ोटो अपलोड / बदलें')}</span>
+          <span>
+            {buttonLabel ||
+              (targetType === 'video'
+                ? t(language, 'Cover Photo Only', 'कवर फ़ोटो बदलें')
+                : t(language, 'Browse / Change Photo', 'फ़ोटो अपलोड / बदलें'))}
+          </span>
         </button>
 
         {previousUrl && (
@@ -536,6 +541,16 @@ export function AdminImageControl({
 
             <div className="p-5 sm:p-6 space-y-5">
               {!isAdmin && <AdminLoginBox compact />}
+
+              {targetType === 'video' && (
+                <div className="bg-[#FEF3C7]/60 border border-[#C59B38] text-[#4A0E17] px-3.5 py-2 text-xs">
+                  {t(
+                    language,
+                    'This picker updates only the video poster/cover image. To upload or replace an MP4, MOV, or WEBM video file, use the "Upload Video" or "Replace Video" button.',
+                    'यह विकल्प केवल वीडियो की कवर फ़ोटो बदलने के लिए है। MP4, MOV या WEBM वीडियो अपलोड करने के लिए "Upload Video" या "Replace Video" बटन का उपयोग करें।'
+                  )}
+                </div>
+              )}
 
               {errorMsg && (
                 <div className="bg-[#FEE2E2] border border-[#DC2626] text-[#991B1B] px-3.5 py-2.5 text-xs font-medium">

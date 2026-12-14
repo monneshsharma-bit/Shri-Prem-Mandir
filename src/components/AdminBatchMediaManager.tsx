@@ -13,6 +13,7 @@ import {
   Search,
   Trash2,
   Upload,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -34,13 +35,20 @@ import {
   MediaStatus,
   SlideDurationSeconds,
 } from '../types';
-import { clampString, detectDeviceSource, generateRecordId } from '../utils/templeUtils';
+import {
+  buildWebsiteSettingsFirestorePayload,
+  clampString,
+  detectDeviceSource,
+  generateRecordId,
+} from '../utils/templeUtils';
 import {
   computeFileFingerprint,
   deleteRemoteMediaIfOwned,
   formatFileSize,
   generateImageThumbnail,
   generateVideoThumbnail,
+  isCloudinaryConfigured,
+  isExpressUploadAvailable,
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
@@ -152,6 +160,14 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   const [titleDraft, setTitleDraft] = useState('');
   const [savingDuration, setSavingDuration] = useState(false);
 
+  const replaceVideoInputRef = useRef<HTMLInputElement>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const replaceAbortRef = useRef<AbortController | null>(null);
+  const [replacingVideoId, setReplacingVideoId] = useState<string | null>(null);
+  const [replaceTargetVideo, setReplaceTargetVideo] = useState<GalleryVideo | null>(null);
+  const [replaceVideoPct, setReplaceVideoPct] = useState(0);
+  const [hostingLabel, setHostingLabel] = useState('Resumable Video Upload (up to 250 MB)');
+
   // Sync unified sorted library list whenever Firestore data refreshes
   const baseUnifiedList = useMemo<UnifiedMediaEntry[]>(() => {
     const entries: UnifiedMediaEntry[] = [];
@@ -204,7 +220,21 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   useEffect(() => {
     return () => {
       queueRef.current.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+      batchAbortRef.current?.abort();
+      replaceAbortRef.current?.abort();
     };
+  }, []);
+
+  useEffect(() => {
+    isExpressUploadAvailable().then((expressOk) => {
+      if (expressOk) {
+        setHostingLabel('Resumable Media Server (up to 250 MB)');
+      } else if (isCloudinaryConfigured()) {
+        setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
+      } else {
+        setHostingLabel('Firebase Storage (up to 250 MB) / YouTube Link');
+      }
+    });
   }, []);
 
   const existingPhotoHashes = useMemo(() => {
@@ -323,6 +353,8 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     if (targets.length === 0) return;
 
     setBatchRunning(true);
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
     const uid = activeAdminProfile.uid;
     const device = detectDeviceSource();
 
@@ -339,8 +371,11 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     let cursor = 0;
     let successCount = 0;
     let failCount = 0;
+    const hasVideoTargets = targets.some((tItem) => tItem.kind === 'video');
+    const workerCount = hasVideoTargets ? 2 : UPLOAD_CONCURRENCY;
 
     const processOne = async (item: BatchQueueItem) => {
+      if (controller.signal.aborted) return;
       setQueue((prev) =>
         prev.map((q) =>
           q.localId === item.localId
@@ -355,11 +390,17 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             ? await generateImageThumbnail(item.file, 480)
             : await generateVideoThumbnail(item.file, 480);
 
-        const uploaded = await uploadMediaWithProgress(item.file, thumbFile, (pct) => {
-          setQueue((prev) =>
-            prev.map((q) => (q.localId === item.localId ? { ...q, progress: pct } : q))
-          );
-        });
+        const uploaded = await uploadMediaWithProgress(
+          item.file,
+          thumbFile,
+          (pct) => {
+            setQueue((prev) =>
+              prev.map((q) => (q.localId === item.localId ? { ...q, progress: pct } : q))
+            );
+          },
+          item.kind === 'video' ? 'temple_media/videos' : 'temple_media/photos',
+          controller.signal
+        );
 
         const assignedOrder = targetIndexMap.get(item.localId) || 1000;
         const recordId = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
@@ -479,12 +520,13 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
     };
 
     const workers = Array.from(
-      { length: Math.min(UPLOAD_CONCURRENCY, targets.length) },
+      { length: Math.min(workerCount, targets.length) },
       () => worker()
     );
     await Promise.all(workers);
 
     await refreshPublicData();
+    batchAbortRef.current = null;
     setBatchRunning(false);
 
     if (failCount === 0) {
@@ -764,22 +806,9 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
       );
       if (isFirebaseAdmin) {
         await setDoc(doc(db, 'website_settings', 'main'), {
-          templeName: clampString(websiteSettings.templeName || 'Shri Prem Mandir', 120),
-          hindiName: clampString(websiteSettings.hindiName || 'श्री प्रेम मंदिर', 120),
-          tagline: clampString(websiteSettings.tagline, 200),
-          location: clampString(websiteSettings.location || 'Mataji Park Dabouli', 200),
-          welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-          welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-          aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-          darshanHours: clampString(websiteSettings.darshanHours, 200),
-          contactPerson: clampString(websiteSettings.contactPerson || 'Manish Sharma', 100),
-          mobile: clampString(websiteSettings.mobile || '9935418739', 30),
-          whatsapp: clampString(websiteSettings.whatsapp, 30),
-          liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-          liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-          heroImageUrl: clampString(websiteSettings.heroImageUrl, 500),
-          aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl, 500),
-          gallerySlideDuration: validDuration,
+          ...buildWebsiteSettingsFirestorePayload(websiteSettings, {
+            gallerySlideDuration: validDuration,
+          }),
           updatedAt: serverTimestamp(),
         }).catch((fsErr) => {
           if (!savedViaExpress) throw fsErr;
@@ -791,6 +820,92 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
       onError(err instanceof Error ? err.message : 'Unable to update slide timing.');
     } finally {
       setSavingDuration(false);
+    }
+  };
+
+  const handleReplaceCardVideoFile = async (file: File) => {
+    const target = replaceTargetVideo;
+    if (!target || !isAdmin || !activeAdminProfile) return;
+
+    const check = validateMediaFile(file, 'video');
+    if (!check.valid) {
+      onError(check.error || 'Please select a valid MP4, MOV, or WEBM video.');
+      return;
+    }
+
+    setReplacingVideoId(target.id);
+    setReplaceVideoPct(5);
+    const controller = new AbortController();
+    replaceAbortRef.current = controller;
+    try {
+      const thumbFile = await generateVideoThumbnail(file, 480);
+      const uploaded = await uploadMediaWithProgress(
+        file,
+        thumbFile,
+        (pct) => setReplaceVideoPct(pct),
+        'temple_media/videos',
+        controller.signal
+      );
+
+      const nextVideoUrl = clampString(uploaded.url, 600);
+      const nextThumbUrl = clampString(
+        uploaded.thumbUrl || target.thumbnailUrl || EVENING_AARTI_IMAGE,
+        600
+      );
+      const oldVideoUrl = target.videoUrl;
+
+      const savedViaExpress = await saveTempleMutation(
+        'upsertGalleryVideo',
+        target.id,
+        {
+          videoUrl: nextVideoUrl,
+          thumbnailUrl: nextThumbUrl,
+          fileSize: uploaded.size,
+          mimeType: clampString(uploaded.mimeType || 'video/mp4', 80),
+          isUpdateOnly: true,
+        },
+        true
+      );
+
+      if (isFirebaseAdmin) {
+        const ref = doc(db, 'videos', target.id);
+        await updateDoc(ref, {
+          videoUrl: nextVideoUrl,
+          thumbnailUrl: nextThumbUrl,
+          fileSize: uploaded.size,
+          mimeType: clampString(uploaded.mimeType || 'video/mp4', 80),
+          updatedAt: serverTimestamp(),
+        }).catch(async () => {
+          await setDoc(ref, {
+            ...target,
+            videoUrl: nextVideoUrl,
+            thumbnailUrl: nextThumbUrl,
+            fileSize: uploaded.size,
+            mimeType: clampString(uploaded.mimeType || 'video/mp4', 80),
+            uploadedBy: target.uploadedBy || activeAdminProfile.uid,
+            createdAt: target.createdAt || serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }).catch((fsErr) => {
+          if (!savedViaExpress) throw fsErr;
+        });
+      } else if (!savedViaExpress) {
+        throw new Error('Authorized Mandir Admin sign-in required.');
+      }
+
+      if (oldVideoUrl && oldVideoUrl !== nextVideoUrl) {
+        await deleteRemoteMediaIfOwned(oldVideoUrl);
+      }
+
+      await refreshPublicData();
+      onNotify(`Replaced video file for "${target.title}" (${formatFileSize(uploaded.size)}).`);
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Unable to replace video.');
+    } finally {
+      replaceAbortRef.current = null;
+      setReplacingVideoId(null);
+      setReplaceTargetVideo(null);
+      setReplaceVideoPct(0);
     }
   };
 
@@ -863,9 +978,12 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             <p className="text-xs text-[#5C3A31] mt-1">
               {t(
                 language,
-                'Supports JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV from Windows/Mac PC, Android, or iPhone. Automatically generates fast thumbnails while preserving original quality.',
-                'कंप्यूटर, एंड्रॉइड या आईफ़ोन से JPG, PNG, WEBP, GIF, MP4, WEBM, MOV चुनें। मूल गुणवत्ता सुरक्षित रखते हुए तेज़ लोडिंग थंबनेल स्वतः बनते हैं।'
+                'Supports JPG, JPEG, PNG, WEBP, GIF, MP4, WEBM, MOV, M4V (up to 250 MB per file) from Windows/Mac PC, Android, or iPhone.',
+                'कंप्यूटर, एंड्रॉइड या आईफ़ोन से JPG, PNG, WEBP, GIF व 250 MB तक के MP4, WEBM, MOV वीडियो चुनें।'
               )}
+            </p>
+            <p className="text-[11px] font-semibold text-[#4A0E17] mt-1">
+              {t(language, 'Active Video Upload Mode', 'सक्रिय वीडियो अपलोड माध्यम')}: {hostingLabel}
             </p>
           </div>
 
@@ -892,7 +1010,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
               ref={videoBrowseRef}
               type="file"
               multiple
-              accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+              accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
               onChange={(e) => handleFilesSelected(e.target.files, 'video')}
               className="hidden"
             />
@@ -910,7 +1028,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
               ref={allMediaBrowseRef}
               type="file"
               multiple
-              accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+              accept="image/jpeg,image/jpg,image/png,image/webp,image/gif,video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
               onChange={(e) => handleFilesSelected(e.target.files)}
               className="hidden"
             />
@@ -1015,7 +1133,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             )}
           </span>
           <span className="text-xs text-[#6E493E] mt-1">
-            JPG · JPEG · PNG · WEBP · GIF · MP4 · WEBM · MOV (max 150 MB per file)
+            JPG · JPEG · PNG · WEBP · GIF · MP4 · WEBM · MOV (max 250 MB per file)
           </span>
         </div>
 
@@ -1069,19 +1187,28 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  disabled={batchRunning || (pendingCount === 0 && failedCount === 0)}
-                  onClick={() => runBatchUpload(false)}
-                  className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] disabled:opacity-50 text-white text-xs font-semibold"
-                >
-                  <Upload className="w-3.5 h-3.5" />
-                  <span>
-                    {batchRunning
-                      ? t(language, 'Uploading Batch...', 'बैच अपलोड हो रहा है...')
-                      : t(language, 'Upload & Publish Queue', 'कतार अपलोड एवं प्रकाशित करें')}
-                  </span>
-                </button>
+                {batchRunning ? (
+                  <button
+                    type="button"
+                    onClick={() => batchAbortRef.current?.abort()}
+                    className="inline-flex items-center gap-1.5 px-4 py-2.5 bg-[#DC2626] text-white text-xs font-semibold"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>{t(language, 'Cancel Batch', 'अपलोड रोकें')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={pendingCount === 0 && failedCount === 0}
+                    onClick={() => runBatchUpload(false)}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 bg-[#E66C14] hover:bg-[#cf5c0c] disabled:opacity-50 text-white text-xs font-semibold"
+                  >
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>
+                      {t(language, 'Upload & Publish Queue', 'कतार अपलोड एवं प्रकाशित करें')}
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1467,9 +1594,46 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
                   targetType={entry.kind === 'photo' ? 'gallery' : 'video'}
                   targetId={entry.id}
                   label={entry.title}
+                  buttonLabel={
+                    entry.kind === 'video'
+                      ? t(language, 'Cover Photo Only', 'कवर फ़ोटो बदलें')
+                      : undefined
+                  }
                   currentUrl={entry.kind === 'photo' ? entry.fullUrl : entry.thumbUrl}
                   compact
                 />
+
+                {entry.kind === 'video' && (
+                  <div className="bg-[#3B0A12] border-t border-[#C59B38]/30 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px]">
+                    <button
+                      type="button"
+                      disabled={replacingVideoId === entry.id}
+                      onClick={() => {
+                        setReplaceTargetVideo(entry.raw);
+                        replaceVideoInputRef.current?.click();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#E66C14] hover:bg-[#cf5c0c] text-white font-semibold disabled:opacity-60"
+                    >
+                      <Film className="w-3 h-3" />
+                      <span>
+                        {replacingVideoId === entry.id
+                          ? `${t(language, 'Uploading Video...', 'अपलोड...')} ${replaceVideoPct}%`
+                          : entry.fullUrl
+                          ? t(language, 'Replace Video (250 MB)', 'वीडियो बदलें (250 MB)')
+                          : t(language, 'Upload Video (MP4/MOV)', 'वीडियो फ़ाइल अपलोड करें')}
+                      </span>
+                    </button>
+                    {replacingVideoId === entry.id && (
+                      <button
+                        type="button"
+                        onClick={() => replaceAbortRef.current?.abort()}
+                        className="px-2 py-1 bg-[#DC2626] text-white font-semibold"
+                      >
+                        {t(language, 'Cancel', 'रोकें')}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {/* Details, Caption Edit & Moderation */}
                 <div className="p-3.5 space-y-2.5 flex-1 flex flex-col justify-between">
@@ -1564,6 +1728,18 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             );
           })}
         </div>
+
+        <input
+          ref={replaceVideoInputRef}
+          type="file"
+          accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (file) void handleReplaceCardVideoFile(file);
+          }}
+          className="hidden"
+        />
 
         {filteredManageList.length > manageLimit && (
           <div className="flex justify-center pt-2">

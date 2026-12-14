@@ -15,7 +15,7 @@ service firebase.storage {
     match /temple_media/{allPaths=**} {
       allow read: if true;
       allow write, delete: if isAdmin() &&
-        request.resource.size < 150 * 1024 * 1024 &&
+        request.resource.size <= 250 * 1024 * 1024 &&
         (
           request.resource.contentType.matches('image/.*') ||
           request.resource.contentType.matches('video/.*')

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import {
   collection,
@@ -49,12 +49,19 @@ import {
   WebsiteSettings,
 } from '../types';
 import {
+  buildWebsiteSettingsFirestorePayload,
   clampString,
   formatINR,
   sanitizeId,
 } from '../utils/templeUtils';
-import { uploadMediaWithProgress } from '../utils/mediaUpload';
-import { ResolvedImg } from '../utils/mediaAssets';
+import {
+  deleteRemoteMediaIfOwned,
+  formatFileSize,
+  generateVideoThumbnail,
+  uploadMediaWithProgress,
+  validateMediaFile,
+} from '../utils/mediaUpload';
+import { ResolvedImg, ResolvedVideo } from '../utils/mediaAssets';
 import { DeityArtwork } from '../components/DeityArtwork';
 import { t } from '../data/translations';
 
@@ -136,7 +143,16 @@ export function AdminDashboardPage() {
   }, [searchParams]);
 
   // Media & Aarti Upload Refs
+  const aartiUploadAbortRef = useRef<AbortController | null>(null);
   const [aartiVideoUploading, setAartiVideoUploading] = useState(false);
+  const [aartiVideoProgress, setAartiVideoProgress] = useState(0);
+  const [aartiVideoFileSize, setAartiVideoFileSize] = useState<number>(0);
+
+  useEffect(() => {
+    return () => {
+      aartiUploadAbortRef.current?.abort();
+    };
+  }, []);
 
   // Deity Edit Modal/Form State
   const [editingDeity, setEditingDeity] = useState<DeityProfile | null>(null);
@@ -347,7 +363,11 @@ export function AdminDashboardPage() {
       return;
     }
     try {
+      const target = aartiList.find((x) => x.id === id);
       await deleteDoc(doc(db, 'aarti', id));
+      if (target?.recordedVideoUrl) {
+        await deleteRemoteMediaIfOwned(target.recordedVideoUrl);
+      }
       await refreshPublicData();
       notify('Aarti item deleted.');
     } catch (err) {
@@ -554,24 +574,9 @@ export function AdminDashboardPage() {
     e.preventDefault();
     const rawDuration = Number(websiteSettings.gallerySlideDuration);
     const validDuration = ([3, 5, 6, 10, 15].includes(rawDuration) ? rawDuration : 6) as 3 | 5 | 6 | 10 | 15;
-    const settingsPayload = {
-      templeName: clampString(settingsForm.templeName || 'Shri Prem Mandir', 120),
-      hindiName: clampString(settingsForm.hindiName || 'श्री प्रेम मंदिर', 120),
-      tagline: clampString(settingsForm.tagline, 200),
-      location: clampString(settingsForm.location || 'Mataji Park Dabouli', 200),
-      welcomeTitle: clampString(settingsForm.welcomeTitle, 180),
-      welcomeMessage: clampString(settingsForm.welcomeMessage, 2000),
-      aboutHistory: clampString(settingsForm.aboutHistory, 4000),
-      darshanHours: clampString(settingsForm.darshanHours, 200),
-      contactPerson: clampString(settingsForm.contactPerson || 'Manish Sharma', 100),
-      mobile: clampString(settingsForm.mobile || '9935418739', 30),
-      whatsapp: clampString(settingsForm.whatsapp, 30),
-      liveDarshanYoutubeUrl: clampString(settingsForm.liveDarshanYoutubeUrl, 500),
-      liveDarshanActive: Boolean(settingsForm.liveDarshanActive),
-      heroImageUrl: clampString(settingsForm.heroImageUrl, 500),
-      aartiBannerUrl: clampString(settingsForm.aartiBannerUrl, 500),
+    const settingsPayload = buildWebsiteSettingsFirestorePayload(settingsForm, {
       gallerySlideDuration: validDuration,
-    };
+    });
     try {
       const savedViaExpress = await saveTempleMutation('updateSettings', 'main', settingsPayload, true);
 
@@ -1030,7 +1035,13 @@ export function AdminDashboardPage() {
                       className="hidden"
                       onChange={async (e) => {
                         const file = e.target.files?.[0];
+                        e.target.value = '';
                         if (!file) return;
+                        const check = validateMediaFile(file, 'image');
+                        if (!check.valid) {
+                          setErrorMessage(check.error || 'Please choose a valid image file.');
+                          return;
+                        }
                         setDeityUploading(true);
                         try {
                           const res = await uploadSingleFileToServer(file, () => {});
@@ -1165,42 +1176,115 @@ export function AdminDashboardPage() {
               placeholder="YouTube Live / Video URL (https://youtube.com/...)"
               className="w-full px-3 py-2 border border-[#C59B38]/40 bg-[#FBF7EE] text-sm"
             />
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                type="text"
-                value={aartiForm.recordedVideoUrl}
-                onChange={(e) => setAartiForm({ ...aartiForm, recordedVideoUrl: e.target.value })}
-                placeholder="Recorded MP4 URL (/uploads/media/...)"
-                className="flex-1 px-3 py-2 border border-[#C59B38]/40 bg-[#FBF7EE] text-sm"
-              />
-              <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold cursor-pointer shrink-0">
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>
-                  {aartiVideoUploading
-                    ? t(language, 'Uploading...', 'अपलोड...')
-                    : t(language, 'Browse Video', 'वीडियो ब्राउज़ करें')}
-                </span>
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row gap-2">
                 <input
-                  type="file"
-                  accept="video/*"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    if (!file) return;
-                    setAartiVideoUploading(true);
-                    try {
-                      const res = await uploadSingleFileToServer(file, () => {});
-                      setAartiForm({ ...aartiForm, recordedVideoUrl: res.url });
-                    } catch (err) {
-                      setErrorMessage(
-                        err instanceof Error ? err.message : 'Aarti video upload failed.'
-                      );
-                    } finally {
-                      setAartiVideoUploading(false);
-                    }
-                  }}
+                  type="text"
+                  value={aartiForm.recordedVideoUrl}
+                  onChange={(e) => setAartiForm({ ...aartiForm, recordedVideoUrl: e.target.value })}
+                  placeholder="Recorded MP4 / MOV / WEBM Video URL (up to 250 MB)"
+                  className="flex-1 px-3 py-2 border border-[#C59B38]/40 bg-[#FBF7EE] text-sm"
                 />
-              </label>
+                <label className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold cursor-pointer shrink-0">
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>
+                    {aartiVideoUploading
+                      ? `${t(language, 'Uploading', 'अपलोड')} ${aartiVideoProgress}%`
+                      : t(language, 'Browse Video (250 MB)', 'वीडियो चुनें (250 MB)')}
+                  </span>
+                  <input
+                    type="file"
+                    accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
+                    disabled={aartiVideoUploading}
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      const check = validateMediaFile(file, 'video');
+                      if (!check.valid) {
+                        setErrorMessage(check.error || 'Unsupported video file.');
+                        return;
+                      }
+                      setErrorMessage('');
+                      setAartiVideoUploading(true);
+                      setAartiVideoProgress(5);
+                      setAartiVideoFileSize(file.size);
+                      const controller = new AbortController();
+                      aartiUploadAbortRef.current = controller;
+                      try {
+                        const thumbFile = await generateVideoThumbnail(file, 480);
+                        const res = await uploadMediaWithProgress(
+                          file,
+                          thumbFile,
+                          (pct) => setAartiVideoProgress(pct),
+                          'temple_media/aarti',
+                          controller.signal
+                        );
+                        setAartiForm((prev) => ({
+                          ...prev,
+                          streamType: 'recorded_video',
+                          recordedVideoUrl: res.url,
+                        }));
+                        notify(
+                          `Uploaded ${file.name} (${formatFileSize(file.size)}). Click "Save Aarti Schedule" below to publish.`
+                        );
+                      } catch (err) {
+                        setErrorMessage(
+                          err instanceof Error ? err.message : 'Aarti video upload failed.'
+                        );
+                      } finally {
+                        aartiUploadAbortRef.current = null;
+                        setAartiVideoUploading(false);
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+              <p className="text-[11px] text-[#6E493E]">
+                Supports MP4, MOV, WEBM, M4V up to 250 MB (resumable upload).
+              </p>
+              {aartiVideoUploading && (
+                <div className="space-y-1.5">
+                  <div className="w-full h-2 bg-[#E5DEC9]">
+                    <div
+                      className="h-2 bg-[#E66C14] transition-all"
+                      style={{ width: `${aartiVideoProgress}%` }}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono-nums text-[#4A0E17]">
+                    <span>
+                      Uploading ({formatFileSize(aartiVideoFileSize)}) · {aartiVideoProgress}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => aartiUploadAbortRef.current?.abort()}
+                      className="px-2 py-0.5 bg-[#DC2626] text-white font-semibold"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+              {aartiForm.recordedVideoUrl && (
+                <div className="space-y-1.5 border border-[#C59B38]/35 bg-[#FBF7EE] p-2">
+                  <div className="aspect-video bg-black">
+                    <ResolvedVideo
+                      src={aartiForm.recordedVideoUrl}
+                      controls
+                      playsInline
+                      className="w-full h-full object-contain"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAartiForm((prev) => ({ ...prev, recordedVideoUrl: '' }))}
+                    className="text-[11px] text-[#991B1B] font-semibold hover:underline"
+                  >
+                    Remove attached video URL
+                  </button>
+                </div>
+              )}
             </div>
             <textarea
               rows={2}
@@ -1237,7 +1321,11 @@ export function AdminDashboardPage() {
                   </p>
                   <h3 className="font-display text-lg font-bold text-[#2A0A10]">{a.name}</h3>
                   <p className="text-xs text-[#5C3A31]">
-                    {a.youtubeUrl ? `YouTube: ${a.youtubeUrl}` : 'No stream URL set yet'}
+                    {a.youtubeUrl
+                      ? `YouTube: ${a.youtubeUrl}`
+                      : a.recordedVideoUrl
+                      ? `Recorded Video Attached`
+                      : 'No stream URL set yet'}
                   </p>
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
@@ -1866,6 +1954,72 @@ export function AdminDashboardPage() {
                 />
                 <span>Activate Live Darshan Stream on Public Website</span>
               </label>
+            </div>
+
+            <div className="p-4 bg-[#FBF7EE] border border-[#C59B38]/40 space-y-3">
+              <div>
+                <p className="text-xs font-bold uppercase tracking-wider text-[#4A0E17]">
+                  {t(
+                    language,
+                    'Free Cloud Video Hosting (For Static Netlify Hosting up to 250 MB)',
+                    'निःशुल्क क्लाउड वीडियो होस्टिंग (Netlify आदि हेतु 250 MB तक)'
+                  )}
+                </p>
+                <p className="text-[11px] text-[#5C3A31] mt-1">
+                  {t(
+                    language,
+                    'When deployed on static hosting like Netlify, add a free Cloudinary Cloud Name + Unsigned Upload Preset (or Firebase Storage / external upload server) so large MP4/MOV/WEBM videos upload & stream reliably without size limits.',
+                    'Netlify जैसी स्टैटिक होस्टिंग पर बड़े MP4/MOV/WEBM वीडियो अपलोड करने के लिए निःशुल्क Cloudinary Cloud Name एवं Unsigned Preset (या Firebase Storage) यहाँ जोड़ें।'
+                  )}
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <div>
+                  <label className="block font-semibold text-[#4A0E17] mb-1">
+                    Cloudinary Cloud Name
+                  </label>
+                  <input
+                    type="text"
+                    value={settingsForm.cloudinaryCloudName || ''}
+                    onChange={(e) =>
+                      setSettingsForm({ ...settingsForm, cloudinaryCloudName: e.target.value })
+                    }
+                    placeholder="e.g. demo-temple-cloud"
+                    className="w-full px-3 py-2 border border-[#C59B38]/40 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#4A0E17] mb-1">
+                    Cloudinary Unsigned Upload Preset
+                  </label>
+                  <input
+                    type="text"
+                    value={settingsForm.cloudinaryUploadPreset || ''}
+                    onChange={(e) =>
+                      setSettingsForm({
+                        ...settingsForm,
+                        cloudinaryUploadPreset: e.target.value,
+                      })
+                    }
+                    placeholder="e.g. temple_videos_unsigned"
+                    className="w-full px-3 py-2 border border-[#C59B38]/40 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-[#4A0E17] mb-1">
+                    Optional Media Server URL
+                  </label>
+                  <input
+                    type="url"
+                    value={settingsForm.mediaServerUrl || ''}
+                    onChange={(e) =>
+                      setSettingsForm({ ...settingsForm, mediaServerUrl: e.target.value })
+                    }
+                    placeholder="https://media.your-domain.com"
+                    className="w-full px-3 py-2 border border-[#C59B38]/40 bg-white"
+                  />
+                </div>
+              </div>
             </div>
 
             <div>

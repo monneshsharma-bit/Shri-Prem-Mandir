@@ -7,7 +7,11 @@ import {
   setDoc,
 } from 'firebase/firestore';
 import { auth, db, isAuthorizedAdminEmail } from '../firebase';
-import { clampString, generateRecordId } from './templeUtils';
+import {
+  clampString,
+  generateRecordId,
+  resolveMediaUrlWithOrigin,
+} from './templeUtils';
 
 export const FIRESTORE_MEDIA_PREFIX = '/spm-media/';
 const MAX_IMAGE_DATA_URL_LENGTH = 580_000;
@@ -159,7 +163,9 @@ export function useResolvedMediaUrl(url?: string | null): {
   resolving: boolean;
 } {
   const needsAsyncResolve = isFirestoreMediaUrl(url);
-  const [resolvedUrl, setResolvedUrl] = useState<string>(() => getCachedMediaUrlSync(url));
+  const [resolvedUrl, setResolvedUrl] = useState<string>(() =>
+    needsAsyncResolve ? getCachedMediaUrlSync(url) : resolveMediaUrlWithOrigin(url)
+  );
   const [resolving, setResolving] = useState<boolean>(
     () => needsAsyncResolve && !getCachedMediaUrlSync(url)
   );
@@ -172,7 +178,7 @@ export function useResolvedMediaUrl(url?: string | null): {
     }
 
     if (!isFirestoreMediaUrl(url)) {
-      setResolvedUrl(url);
+      setResolvedUrl(resolveMediaUrlWithOrigin(url));
       setResolving(false);
       return;
     }
@@ -480,17 +486,55 @@ export interface ResolvedVideoProps
 }
 
 export const ResolvedVideo = forwardRef<HTMLVideoElement, ResolvedVideoProps>(
-  function ResolvedVideo({ src, poster, ...rest }, ref) {
+  function ResolvedVideo({ src, poster, onError, className = '', preload, playsInline, ...rest }, ref) {
     const { resolvedUrl: resolvedSrc } = useResolvedMediaUrl(src);
     const { resolvedUrl: resolvedPoster } = useResolvedMediaUrl(poster);
+    const [playbackError, setPlaybackError] = useState(false);
+    const [retryNonce, setRetryNonce] = useState(0);
+
+    useEffect(() => {
+      setPlaybackError(false);
+    }, [src, resolvedSrc]);
+
+    const effectiveSrc =
+      resolvedSrc && retryNonce > 0
+        ? `${resolvedSrc}${resolvedSrc.includes('?') ? '&' : '?'}r=${retryNonce}`
+        : resolvedSrc;
 
     return (
-      <video
-        ref={ref}
-        src={resolvedSrc || undefined}
-        poster={resolvedPoster || undefined}
-        {...rest}
-      />
+      <div className="relative w-full h-full">
+        <video
+          ref={ref}
+          src={effectiveSrc || undefined}
+          poster={resolvedPoster || undefined}
+          preload={preload ?? 'metadata'}
+          playsInline={playsInline ?? true}
+          className={className}
+          onLoadedData={() => setPlaybackError(false)}
+          onError={(e) => {
+            setPlaybackError(true);
+            onError?.(e);
+          }}
+          {...rest}
+        />
+        {playbackError && (
+          <div className="absolute inset-0 bg-[#1A0408]/85 flex flex-col items-center justify-center p-4 text-center text-[#FBF7EE] gap-2">
+            <p className="text-xs text-[#F6DF9B] max-w-xs">
+              Video stream could not load cleanly right now. Check connection or retry playback.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setPlaybackError(false);
+                setRetryNonce((n) => n + 1);
+              }}
+              className="px-3.5 py-1.5 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold"
+            >
+              Retry Playback
+            </button>
+          </div>
+        )}
+      </div>
     );
   }
 );

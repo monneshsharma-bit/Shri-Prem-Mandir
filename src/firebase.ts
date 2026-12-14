@@ -31,8 +31,8 @@ const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 export const storage = getStorage(app);
-storage.maxUploadRetryTime = 5000;
-storage.maxOperationRetryTime = 5000;
+storage.maxUploadRetryTime = 120000;
+storage.maxOperationRetryTime = 30000;
 
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });

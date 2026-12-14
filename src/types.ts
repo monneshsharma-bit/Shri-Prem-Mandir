@@ -148,6 +148,9 @@ export interface WebsiteSettings {
   heroImageUrl: string;
   aartiBannerUrl: string;
   gallerySlideDuration?: SlideDurationSeconds;
+  cloudinaryCloudName?: string;
+  cloudinaryUploadPreset?: string;
+  mediaServerUrl?: string;
   updatedAt?: unknown;
 }
 

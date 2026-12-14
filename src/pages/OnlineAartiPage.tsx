@@ -19,8 +19,11 @@ import { AdminImageControl } from '../components/AdminImageControl';
 import { AartiItem, AartiPeriod, StreamType } from '../types';
 import { clampString, isValidSafeUrl, toYoutubeEmbedUrl } from '../utils/templeUtils';
 import {
+  deleteRemoteMediaIfOwned,
   formatFileSize,
   generateVideoThumbnail,
+  isCloudinaryConfigured,
+  isExpressUploadAvailable,
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
@@ -55,6 +58,7 @@ export function OnlineAartiPage() {
 
   // Aarti Video Upload Modal State
   const videoInputRef = useRef<HTMLInputElement>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const [uploadTargetAarti, setUploadTargetAarti] = useState<AartiItem | null>(null);
   const [selectedVideoFile, setSelectedVideoFile] = useState<File | null>(null);
   const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
@@ -66,12 +70,27 @@ export function OnlineAartiPage() {
   const [uploadProgress, setUploadProgress] = useState(0);
   const [uploadErr, setUploadErr] = useState('');
   const [uploadSuccess, setUploadSuccess] = useState('');
+  const [confirmClearCardId, setConfirmClearCardId] = useState<string | null>(null);
+  const [hostingLabel, setHostingLabel] = useState('YouTube / Cloud Video');
 
   useEffect(() => {
     return () => {
       if (videoPreviewUrl) URL.revokeObjectURL(videoPreviewUrl);
     };
   }, [videoPreviewUrl]);
+
+  useEffect(() => {
+    if (!uploadTargetAarti) return;
+    isExpressUploadAvailable().then((expressOk) => {
+      if (expressOk) {
+        setHostingLabel('Resumable Media Server (up to 250 MB)');
+      } else if (isCloudinaryConfigured()) {
+        setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
+      } else {
+        setHostingLabel('Firebase Storage / Free YouTube Link');
+      }
+    });
+  }, [uploadTargetAarti]);
 
   const filtered =
     activePeriod === 'all' ? aartiList : aartiList.filter((a) => a.period === activePeriod);
@@ -165,14 +184,21 @@ export function OnlineAartiPage() {
     setUploadErr('');
     setUploadSuccess('');
     setUploadProgress(5);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
 
     try {
-      let nextRecordedUrl = uploadTargetAarti.recordedVideoUrl || '';
+      const oldVideoUrl = uploadTargetAarti.recordedVideoUrl || '';
+      let nextRecordedUrl = oldVideoUrl;
 
       if (selectedVideoFile) {
         const thumbFile = await generateVideoThumbnail(selectedVideoFile, 480);
-        const uploaded = await uploadMediaWithProgress(selectedVideoFile, thumbFile, (pct) =>
-          setUploadProgress(pct)
+        const uploaded = await uploadMediaWithProgress(
+          selectedVideoFile,
+          thumbFile,
+          (pct) => setUploadProgress(pct),
+          'temple_media/aarti',
+          controller.signal
         );
         nextRecordedUrl = uploaded.url;
       }
@@ -224,6 +250,11 @@ export function OnlineAartiPage() {
       } else if (!savedViaExpress) {
         throw new Error('Authorized Mandir Admin sign-in required.');
       }
+
+      if (selectedVideoFile && oldVideoUrl && oldVideoUrl !== nextRecordedUrl) {
+        await deleteRemoteMediaIfOwned(oldVideoUrl);
+      }
+
       await refreshPublicData();
 
       setSelectedAarti({
@@ -251,40 +282,42 @@ export function OnlineAartiPage() {
           : t(language, 'Video upload failed. Please try again.', 'वीडियो अपलोड असफल रहा।')
       );
     } finally {
+      uploadAbortRef.current = null;
       setUploadingVideo(false);
     }
   };
 
-  const handleClearAartiVideo = async () => {
-    if (!uploadTargetAarti || !isAdmin) return;
+  const handleClearAartiVideo = async (targetItem: AartiItem = uploadTargetAarti!) => {
+    if (!targetItem || !isAdmin) return;
     setUploadingVideo(true);
     setUploadErr('');
     try {
+      const oldVideoUrl = targetItem.recordedVideoUrl || '';
       const clearedFields = {
-        id: uploadTargetAarti.id,
-        name: clampString(uploadTargetAarti.name, 120),
-        hindiName: clampString(uploadTargetAarti.hindiName || '', 120),
-        period: uploadTargetAarti.period,
-        timing: clampString(uploadTargetAarti.timing, 80),
-        description: clampString(uploadTargetAarti.description || '', 600),
+        id: targetItem.id,
+        name: clampString(targetItem.name, 120),
+        hindiName: clampString(targetItem.hindiName || '', 120),
+        period: targetItem.period,
+        timing: clampString(targetItem.timing, 80),
+        description: clampString(targetItem.description || '', 600),
         streamType: 'recorded_video' as StreamType,
         youtubeUrl: '',
         recordedVideoUrl: '',
         isLiveNow: false,
         order:
-          typeof uploadTargetAarti.order === 'number' && uploadTargetAarti.order >= 1
-            ? Math.min(100, uploadTargetAarti.order)
+          typeof targetItem.order === 'number' && targetItem.order >= 1
+            ? Math.min(100, targetItem.order)
             : 1,
       };
       const savedViaExpress = await saveTempleMutation(
         'upsertAarti',
-        uploadTargetAarti.id,
+        targetItem.id,
         clearedFields,
         true
       );
       if (isFirebaseAdmin) {
         try {
-          await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
+          await setDoc(doc(db, 'aarti', targetItem.id), {
             ...clearedFields,
             updatedAt: serverTimestamp(),
           });
@@ -298,14 +331,20 @@ export function OnlineAartiPage() {
       } else if (!savedViaExpress) {
         throw new Error('Authorized Mandir Admin sign-in required.');
       }
+      if (oldVideoUrl) {
+        await deleteRemoteMediaIfOwned(oldVideoUrl);
+      }
+      setConfirmClearCardId(null);
       await refreshPublicData();
-      setYoutubeInput('');
-      setUploadSuccess(
-        t(language, 'Attached video removed.', 'संलग्न आरती वीडियो हटाया गया।')
-      );
-      window.setTimeout(() => {
-        closeVideoUploadModal();
-      }, 700);
+      if (uploadTargetAarti?.id === targetItem.id) {
+        setYoutubeInput('');
+        setUploadSuccess(
+          t(language, 'Attached video removed.', 'संलग्न आरती वीडियो हटाया गया।')
+        );
+        window.setTimeout(() => {
+          closeVideoUploadModal();
+        }, 700);
+      }
     } catch (err) {
       setUploadErr(err instanceof Error ? err.message : 'Unable to clear video.');
     } finally {
@@ -516,10 +555,10 @@ export function OnlineAartiPage() {
             </h2>
             <p className="text-xs text-[#6E493E] mt-1">
               {isAdmin
-                ? t(
+                  ? t(
                     language,
-                    'Select any Aarti below to watch or upload an MP4/WEBM Aarti video directly.',
-                    'नीचे किसी भी आरती को देखने या उसका वीडियो अपलोड करने के लिए विकल्प चुनें।'
+                    'Select any Aarti below to watch or upload an MP4, MOV, or WEBM Aarti video (up to 250 MB).',
+                    'नीचे किसी भी आरती को देखने या 250 MB तक MP4, MOV, WEBM वीडियो अपलोड करने के लिए विकल्प चुनें।'
                   )
                 : t(
                     language,
@@ -590,18 +629,40 @@ export function OnlineAartiPage() {
                             : t(language, 'No Video Yet', 'वीडियो उपलब्ध नहीं')}
                         </span>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => openVideoUploadModal(item)}
-                        className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
-                      >
-                        <Upload className="w-3.5 h-3.5" />
-                        <span>
-                          {itemHasVideo
-                            ? t(language, 'Change / Upload Video', 'वीडियो बदलें / अपलोड करें')
-                            : t(language, 'Browse & Upload Video', 'वीडियो चुनें / अपलोड करें')}
-                        </span>
-                      </button>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openVideoUploadModal(item)}
+                          className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold transition-colors"
+                        >
+                          <Upload className="w-3.5 h-3.5" />
+                          <span>
+                            {itemHasVideo
+                              ? t(language, 'Replace / Edit Video', 'वीडियो बदलें / अपलोड करें')
+                              : t(language, 'Browse & Upload Video', 'वीडियो चुनें / अपलोड करें')}
+                          </span>
+                        </button>
+                        {itemHasVideo &&
+                          (confirmClearCardId === item.id ? (
+                            <button
+                              type="button"
+                              disabled={uploadingVideo}
+                              onClick={() => void handleClearAartiVideo(item)}
+                              className="px-2.5 py-2 bg-[#DC2626] text-white text-xs font-semibold"
+                            >
+                              {t(language, 'Confirm', 'हटाएँ')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearCardId(item.id)}
+                              className="px-2.5 py-2 border border-[#DC2626]/50 text-[#991B1B] hover:bg-[#FEE2E2] text-xs font-semibold"
+                              title={t(language, 'Delete Video', 'वीडियो हटाएँ')}
+                            >
+                              {t(language, 'Delete', 'हटाएँ')}
+                            </button>
+                          ))}
+                      </div>
                     </div>
                   )}
                 </div>
@@ -660,6 +721,13 @@ export function OnlineAartiPage() {
                 </div>
               )}
 
+              <div className="bg-[#F3EAD8] border border-[#C59B38]/40 px-3 py-2 text-[11px] text-[#4A0E17] flex items-center justify-between gap-2">
+                <span className="font-semibold">
+                  {t(language, 'Active Video Hosting', 'सक्रिय वीडियो होस्टिंग')}:
+                </span>
+                <span>{hostingLabel}</span>
+              </div>
+
               {/* Video File Picker & Drag-Drop Box */}
               <div
                 onDragOver={(e) => {
@@ -682,7 +750,7 @@ export function OnlineAartiPage() {
                 <input
                   ref={videoInputRef}
                   type="file"
-                  accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov"
+                  accept="video/mp4,video/webm,video/quicktime,video/x-m4v,.mp4,.webm,.mov,.m4v"
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (file) acceptPickedVideo(file);
@@ -705,6 +773,7 @@ export function OnlineAartiPage() {
                     )}
                     <button
                       type="button"
+                      disabled={uploadingVideo}
                       onClick={() => videoInputRef.current?.click()}
                       className="inline-flex items-center gap-2 px-4 py-2 bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold"
                     >
@@ -721,8 +790,8 @@ export function OnlineAartiPage() {
                     <p className="text-sm font-semibold text-[#2A0A10]">
                       {t(
                         language,
-                        'Browse Video from PC / Mobile or Drag & Drop (MP4, WEBM, MOV up to 150 MB)',
-                        'कंप्यूटर / मोबाइल से आरती वीडियो चुनें या यहाँ ड्रैग करें (MP4, WEBM, MOV)'
+                        'Browse Video from PC / Mobile or Drag & Drop (MP4, MOV, WEBM up to 250 MB)',
+                        'कंप्यूटर / मोबाइल से आरती वीडियो चुनें या यहाँ ड्रैग करें (MP4, MOV, WEBM अधिकतम 250 MB)'
                       )}
                     </p>
                     <button
@@ -793,12 +862,22 @@ export function OnlineAartiPage() {
                   </span>
                 </button>
 
+                {uploadingVideo && (
+                  <button
+                    type="button"
+                    onClick={() => uploadAbortRef.current?.abort()}
+                    className="px-4 py-2.5 bg-[#DC2626] text-white text-xs font-semibold"
+                  >
+                    {t(language, 'Cancel Upload', 'अपलोड रोकें')}
+                  </button>
+                )}
+
                 {isAdmin &&
                   (uploadTargetAarti.recordedVideoUrl || uploadTargetAarti.youtubeUrl) && (
                     <button
                       type="button"
                       disabled={uploadingVideo}
-                      onClick={handleClearAartiVideo}
+                      onClick={() => void handleClearAartiVideo(uploadTargetAarti)}
                       className="inline-flex items-center gap-1.5 px-4 py-2.5 border border-[#DC2626]/40 text-[#991B1B] hover:bg-[#FEE2E2] text-xs font-semibold"
                     >
                       <RotateCcw className="w-3.5 h-3.5" />

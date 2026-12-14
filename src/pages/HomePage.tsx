@@ -66,7 +66,13 @@ import {
   SlideDurationSeconds,
   TempleNotification,
 } from '../types';
-import { clampString, detectDeviceSource, generateRecordId, sanitizeId } from '../utils/templeUtils';
+import {
+  buildWebsiteSettingsFirestorePayload,
+  clampString,
+  detectDeviceSource,
+  generateRecordId,
+  sanitizeId,
+} from '../utils/templeUtils';
 import {
   computeFileFingerprint,
   formatFileSize,
@@ -597,22 +603,11 @@ export function HomePage() {
           });
 
           batch.set(doc(db, 'website_settings', 'main'), {
-            templeName: clampString(websiteSettings.templeName || 'Shri Prem Mandir', 120),
-            hindiName: clampString(websiteSettings.hindiName || 'श्री प्रेम मंदिर', 120),
-            tagline: clampString(websiteSettings.tagline, 200),
-            location: clampString(websiteSettings.location || 'Mataji Park Dabouli', 200),
-            welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-            welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-            aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-            darshanHours: clampString(websiteSettings.darshanHours, 200),
-            contactPerson: clampString(websiteSettings.contactPerson || 'Manish Sharma', 100),
-            mobile: clampString(websiteSettings.mobile || '9935418739', 30),
-            whatsapp: clampString(websiteSettings.whatsapp, 30),
-            liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-            liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-            heroImageUrl: primaryHeroUrl,
-            aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500),
-            gallerySlideDuration: validDuration,
+            ...buildWebsiteSettingsFirestorePayload(websiteSettings, {
+              heroImageUrl: primaryHeroUrl,
+              aartiBannerUrl: clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500),
+              gallerySlideDuration: validDuration,
+            }),
             updatedAt: serverTimestamp(),
           });
 

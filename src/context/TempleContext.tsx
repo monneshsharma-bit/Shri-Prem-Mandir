@@ -58,8 +58,12 @@ import {
   WebsiteSettings,
 } from '../types';
 import { AppLanguage } from '../data/translations';
-import { clampString } from '../utils/templeUtils';
-import { isExpressUploadAvailable, setMediaAuthTokenProvider } from '../utils/mediaUpload';
+import { buildWebsiteSettingsFirestorePayload, clampString } from '../utils/templeUtils';
+import {
+  isExpressUploadAvailable,
+  setCloudVideoHostingConfig,
+  setMediaAuthTokenProvider,
+} from '../utils/mediaUpload';
 
 const VALID_SLIDE_DURATIONS = new Set([3, 5, 6, 10, 15]);
 function normalizeSlideDuration(val: unknown): 3 | 5 | 6 | 10 | 15 {
@@ -232,6 +236,19 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     setMediaAuthTokenProvider(() => otpTokenRef.current);
   }, []);
+
+  // Keep cloud video hosting settings synced across runtime & video player
+  useEffect(() => {
+    setCloudVideoHostingConfig({
+      cloudinaryCloudName: websiteSettings.cloudinaryCloudName,
+      cloudinaryUploadPreset: websiteSettings.cloudinaryUploadPreset,
+      mediaServerUrl: websiteSettings.mediaServerUrl,
+    });
+  }, [
+    websiteSettings.cloudinaryCloudName,
+    websiteSettings.cloudinaryUploadPreset,
+    websiteSettings.mediaServerUrl,
+  ]);
 
   const clearAuthRejectionError = useCallback(() => {
     setAuthRejectionError('');
@@ -821,8 +838,9 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
     const batch = writeBatch(db);
 
     batch.set(doc(db, 'website_settings', 'main'), {
-      ...DEFAULT_WEBSITE_SETTINGS,
-      gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
+      ...buildWebsiteSettingsFirestorePayload(DEFAULT_WEBSITE_SETTINGS, {
+        gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
+      }),
       updatedAt: serverTimestamp(),
     });
 
@@ -1012,22 +1030,11 @@ export function TempleProvider({ children }: { children: React.ReactNode }) {
                 : clampString(websiteSettings.aartiBannerUrl || EVENING_AARTI_IMAGE, 500);
 
             await setDoc(doc(db, 'website_settings', 'main'), {
-              templeName: clampString(websiteSettings.templeName, 120),
-              hindiName: clampString(websiteSettings.hindiName, 120),
-              tagline: clampString(websiteSettings.tagline, 200),
-              location: clampString(websiteSettings.location, 200),
-              welcomeTitle: clampString(websiteSettings.welcomeTitle, 180),
-              welcomeMessage: clampString(websiteSettings.welcomeMessage, 2000),
-              aboutHistory: clampString(websiteSettings.aboutHistory, 4000),
-              darshanHours: clampString(websiteSettings.darshanHours, 200),
-              contactPerson: clampString(websiteSettings.contactPerson, 100),
-              mobile: clampString(websiteSettings.mobile, 30),
-              whatsapp: clampString(websiteSettings.whatsapp, 30),
-              liveDarshanYoutubeUrl: clampString(websiteSettings.liveDarshanYoutubeUrl, 500),
-              liveDarshanActive: Boolean(websiteSettings.liveDarshanActive),
-              heroImageUrl: nextHero,
-              aartiBannerUrl: nextAarti,
-              gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
+              ...buildWebsiteSettingsFirestorePayload(websiteSettings, {
+                heroImageUrl: nextHero,
+                aartiBannerUrl: nextAarti,
+                gallerySlideDuration: normalizeSlideDuration(websiteSettings.gallerySlideDuration),
+              }),
               updatedAt: serverTimestamp(),
             });
           } else if (targetType === 'festival') {

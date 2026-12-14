@@ -36,7 +36,7 @@ const CHUNK_TMP_DIR = path.resolve(UPLOADS_ROOT, '.tmp-chunks');
 const SESSION_KEY_FILE = path.resolve(UPLOADS_ROOT, '.session-key');
 const TEMPLE_STATE_FILE = path.resolve(UPLOADS_ROOT, 'temple-state.json');
 const ADMIN_PROFILES_FILE = path.resolve(UPLOADS_ROOT, 'admin-profiles.json');
-const MAX_MEDIA_BYTES = 150 * 1024 * 1024; // 150 MB
+const MAX_MEDIA_BYTES = 250 * 1024 * 1024; // 250 MB
 
 fs.mkdirSync(MEDIA_DIR, { recursive: true });
 fs.mkdirSync(CHUNK_TMP_DIR, { recursive: true });
@@ -383,7 +383,12 @@ const ALLOWED_IMAGE_MIMES = new Set([
   'image/webp',
   'image/gif',
 ]);
-const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
+const ALLOWED_VIDEO_MIMES = new Set([
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/x-m4v',
+]);
 
 const EXT_BY_MIME: Record<string, string> = {
   'image/jpeg': '.jpg',
@@ -392,6 +397,7 @@ const EXT_BY_MIME: Record<string, string> = {
   'image/webp': '.webp',
   'image/gif': '.gif',
   'video/mp4': '.mp4',
+  'video/x-m4v': '.mp4',
   'video/webm': '.webm',
   'video/quicktime': '.mov',
 };
@@ -403,14 +409,18 @@ const MIME_BY_EXT: Record<string, string> = {
   '.webp': 'image/webp',
   '.gif': 'image/gif',
   '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
   '.webm': 'video/webm',
   '.mov': 'video/quicktime',
 };
 
 function resolveAllowedMime(rawMime: string | undefined, fileName: string | undefined): string | null {
-  const mime = (rawMime || '').toLowerCase().trim();
-  if (ALLOWED_IMAGE_MIMES.has(mime) || ALLOWED_VIDEO_MIMES.has(mime)) {
+  const mime = (rawMime || '').split(';')[0].toLowerCase().trim();
+  if (ALLOWED_IMAGE_MIMES.has(mime)) {
     return mime;
+  }
+  if (ALLOWED_VIDEO_MIMES.has(mime)) {
+    return mime === 'video/x-m4v' ? 'video/mp4' : mime;
   }
   const ext = path.extname(fileName || '').toLowerCase();
   const byExt = MIME_BY_EXT[ext];
@@ -620,12 +630,41 @@ async function startServer() {
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
 
-  // Serve ONLY uploaded media files (never the parent uploads/ directory)
+  // Support cross-origin calls if static frontend points VITE_MEDIA_API_URL to this Express media server
+  app.use(['/api', '/uploads/media'], (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Authorization, Content-Type, X-Requested-With, Range'
+      );
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+      res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, Content-Length');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
+  // Serve ONLY uploaded media files with HTTP byte-range streaming & explicit video MIME types
   app.use(
     '/uploads/media',
     express.static(MEDIA_DIR, {
       acceptRanges: true,
       maxAge: '7d',
+      setHeaders: (res, filePath) => {
+        const ext = path.extname(filePath).toLowerCase();
+        if (MIME_BY_EXT[ext]) {
+          res.setHeader('Content-Type', MIME_BY_EXT[ext]);
+        }
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      },
     })
   );
 
@@ -637,6 +676,7 @@ async function startServer() {
     res.json({
       ok: true,
       storage: 'local_disk',
+      resumable: true,
       maxFileSizeBytes: MAX_MEDIA_BYTES,
     });
   });
@@ -1208,7 +1248,49 @@ async function startServer() {
     }
   );
 
-  // Chunked Media Upload Step 1: Receive individual chunk (avoids proxy/body-limit errors)
+  // Resumable Media Upload Status: returns chunk indices already received on disk
+  app.get('/api/media/upload-status/:uploadId', requireAdminAuth, async (req, res) => {
+    const uploadId = String(req.params.uploadId || '').trim();
+    if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
+      res.status(400).json({ error: 'Invalid uploadId.' });
+      return;
+    }
+
+    const uploadDir = path.resolve(CHUNK_TMP_DIR, uploadId);
+    if (!uploadDir.startsWith(CHUNK_TMP_DIR + path.sep)) {
+      res.status(403).json({ error: 'Access denied.' });
+      return;
+    }
+
+    if (!fs.existsSync(uploadDir)) {
+      res.json({ uploadId, uploadedChunks: [], totalBytesReceived: 0 });
+      return;
+    }
+
+    try {
+      const entries = await fs.promises.readdir(uploadDir);
+      const uploadedChunks: number[] = [];
+      let totalBytesReceived = 0;
+
+      for (const name of entries) {
+        const match = /^(\d+)\.part$/.exec(name);
+        if (!match) continue;
+        const partPath = path.resolve(uploadDir, name);
+        const stat = await fs.promises.stat(partPath).catch(() => null);
+        if (stat && stat.isFile() && stat.size > 0) {
+          uploadedChunks.push(Number(match[1]));
+          totalBytesReceived += stat.size;
+        }
+      }
+
+      uploadedChunks.sort((a, b) => a - b);
+      res.json({ uploadId, uploadedChunks, totalBytesReceived });
+    } catch {
+      res.json({ uploadId, uploadedChunks: [], totalBytesReceived: 0 });
+    }
+  });
+
+  // Chunked Media Upload Step 1: Receive individual chunk (resumable & proxy-safe)
   app.post(
     '/api/media/upload-chunk',
     requireAdminAuth,
@@ -1221,7 +1303,7 @@ async function startServer() {
         next();
       });
     },
-    (req: AuthedRequest, res) => {
+    async (req: AuthedRequest, res) => {
       const file = req.file;
       const uploadId = String(req.body?.uploadId || '').trim();
       const chunkIndex = Number(req.body?.chunkIndex);
@@ -1231,7 +1313,7 @@ async function startServer() {
         res.status(400).json({ error: 'Chunk binary payload missing.' });
         return;
       }
-      if (!/^[a-zA-Z0-9_-]{8,64}$/.test(uploadId)) {
+      if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) {
         res.status(400).json({ error: 'Invalid uploadId.' });
         return;
       }
@@ -1239,7 +1321,7 @@ async function startServer() {
         !Number.isInteger(chunkIndex) ||
         !Number.isInteger(totalChunks) ||
         totalChunks < 1 ||
-        totalChunks > 2000 ||
+        totalChunks > 2500 ||
         chunkIndex < 0 ||
         chunkIndex >= totalChunks
       ) {
@@ -1252,26 +1334,26 @@ async function startServer() {
         res.status(403).json({ error: 'Access denied.' });
         return;
       }
-      fs.mkdirSync(uploadDir, { recursive: true });
+      await fs.promises.mkdir(uploadDir, { recursive: true });
       const chunkPath = path.resolve(uploadDir, `${chunkIndex}.part`);
       if (!chunkPath.startsWith(uploadDir + path.sep)) {
         res.status(403).json({ error: 'Access denied.' });
         return;
       }
 
-      fs.writeFileSync(chunkPath, file.buffer);
-      res.status(200).json({ ok: true, chunkIndex });
+      await fs.promises.writeFile(chunkPath, file.buffer);
+      res.status(200).json({ ok: true, chunkIndex, size: file.buffer.length });
     }
   );
 
   const completeChunkSchema = z.object({
-    uploadId: z.string().regex(/^[a-zA-Z0-9_-]{8,64}$/),
-    totalChunks: z.number().int().min(1).max(2000),
+    uploadId: z.string().regex(/^[a-zA-Z0-9_-]{8,80}$/),
+    totalChunks: z.number().int().min(1).max(2500),
     fileName: z.string().min(1).max(255),
     mimeType: z.string().max(120).optional().default(''),
   });
 
-  // Chunked Media Upload Step 2: Reassemble verified chunks into MEDIA_DIR
+  // Chunked Media Upload Step 2: Stream-reassemble verified chunks into MEDIA_DIR
   app.post('/api/media/upload-complete', requireAdminAuth, async (req: AuthedRequest, res) => {
     const parsed = completeChunkSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -1294,6 +1376,37 @@ async function startServer() {
       return;
     }
 
+    // Verify all chunks exist and total size stays within limit BEFORE cleaning up temp chunks
+    let totalSize = 0;
+    const missingChunks: number[] = [];
+    for (let i = 0; i < totalChunks; i++) {
+      const chunkPath = path.resolve(uploadDir, `${i}.part`);
+      if (!chunkPath.startsWith(uploadDir + path.sep) || !fs.existsSync(chunkPath)) {
+        missingChunks.push(i);
+        continue;
+      }
+      const stat = await fs.promises.stat(chunkPath);
+      totalSize += stat.size;
+    }
+
+    if (missingChunks.length > 0) {
+      res.status(409).json({
+        error: `Missing ${missingChunks.length} chunk(s) (starting at #${missingChunks[0] + 1}). Resume upload to transfer missing parts.`,
+        missingChunks,
+      });
+      return;
+    }
+
+    if (totalSize > MAX_MEDIA_BYTES) {
+      try {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup failure
+      }
+      res.status(400).json({ error: 'Uploaded file exceeds maximum 250 MB size.' });
+      return;
+    }
+
     const ext = EXT_BY_MIME[resolvedMime] || '';
     const finalName = `spm-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
     const finalPath = path.resolve(MEDIA_DIR, finalName);
@@ -1302,32 +1415,36 @@ async function startServer() {
       return;
     }
 
-    let totalSize = 0;
     try {
       const writeStream = fs.createWriteStream(finalPath);
+      const streamError = new Promise<never>((_, reject) => {
+        writeStream.on('error', reject);
+      });
+
       for (let i = 0; i < totalChunks; i++) {
         const chunkPath = path.resolve(uploadDir, `${i}.part`);
-        if (!chunkPath.startsWith(uploadDir + path.sep) || !fs.existsSync(chunkPath)) {
-          writeStream.destroy();
-          if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
-          res.status(400).json({ error: `Missing chunk ${i + 1} of ${totalChunks}. Please retry.` });
-          return;
-        }
-        const chunkBuf = fs.readFileSync(chunkPath);
-        totalSize += chunkBuf.length;
-        if (totalSize > MAX_MEDIA_BYTES) {
-          writeStream.destroy();
-          if (fs.existsSync(finalPath)) fs.unlinkSync(finalPath);
-          res.status(400).json({ error: 'Uploaded file exceeds maximum 150 MB size.' });
-          return;
-        }
-        writeStream.write(chunkBuf);
+        await Promise.race([
+          streamError,
+          new Promise<void>((resolve, reject) => {
+            const readStream = fs.createReadStream(chunkPath);
+            readStream.on('error', reject);
+            readStream.on('end', resolve);
+            readStream.pipe(writeStream, { end: false });
+          }),
+        ]);
       }
 
       await new Promise<void>((resolve, reject) => {
-        writeStream.end(() => resolve());
         writeStream.on('error', reject);
+        writeStream.end(() => resolve());
       });
+
+      try {
+        await fs.promises.rm(uploadDir, { recursive: true, force: true });
+      } catch {
+        // ignore temp dir cleanup error
+      }
+      cleanupStaleChunkDirs();
     } catch {
       if (fs.existsSync(finalPath)) {
         try {
@@ -1338,13 +1455,6 @@ async function startServer() {
       }
       res.status(500).json({ error: 'Failed to assemble uploaded media file.' });
       return;
-    } finally {
-      try {
-        fs.rmSync(uploadDir, { recursive: true, force: true });
-      } catch {
-        // ignore temp dir cleanup error
-      }
-      cleanupStaleChunkDirs();
     }
 
     res.status(201).json({

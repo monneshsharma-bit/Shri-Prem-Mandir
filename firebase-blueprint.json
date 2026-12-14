@@ -590,6 +590,18 @@
         "gallerySlideDuration": {
           "type": "number"
         },
+        "cloudinaryCloudName": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "cloudinaryUploadPreset": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "mediaServerUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"

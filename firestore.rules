@@ -257,7 +257,8 @@ service cloud.firestore {
         'templeName', 'hindiName', 'tagline', 'location', 'welcomeTitle',
         'welcomeMessage', 'aboutHistory', 'darshanHours', 'contactPerson',
         'mobile', 'whatsapp', 'liveDarshanYoutubeUrl', 'liveDarshanActive',
-        'heroImageUrl', 'aartiBannerUrl', 'gallerySlideDuration', 'updatedAt'
+        'heroImageUrl', 'aartiBannerUrl', 'gallerySlideDuration',
+        'cloudinaryCloudName', 'cloudinaryUploadPreset', 'mediaServerUrl', 'updatedAt'
       ]) &&
       data.templeName is string && data.templeName.size() >= 2 && data.templeName.size() <= 120 &&
       data.hindiName is string && data.hindiName.size() >= 2 && data.hindiName.size() <= 120 &&
@@ -275,6 +276,9 @@ service cloud.firestore {
       data.heroImageUrl is string && data.heroImageUrl.size() <= 500 &&
       data.aartiBannerUrl is string && data.aartiBannerUrl.size() <= 500 &&
       (!('gallerySlideDuration' in data) || data.gallerySlideDuration in [3, 5, 6, 10, 15]) &&
+      (!('cloudinaryCloudName' in data) || (data.cloudinaryCloudName is string && data.cloudinaryCloudName.size() <= 100)) &&
+      (!('cloudinaryUploadPreset' in data) || (data.cloudinaryUploadPreset is string && data.cloudinaryUploadPreset.size() <= 100)) &&
+      (!('mediaServerUrl' in data) || (data.mediaServerUrl is string && data.mediaServerUrl.size() <= 300)) &&
       data.updatedAt is timestamp;
     }
 
@@ -492,7 +496,7 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'title', 'album', 'description', 'videoUrl', 'youtubeUrl',
-          'thumbnailUrl', 'sortOrder', 'loopPlayback', 'status', 'updatedAt'
+          'thumbnailUrl', 'sortOrder', 'fileSize', 'mimeType', 'loopPlayback', 'status', 'updatedAt'
         ]);
       allow delete: if isAdmin() && isValidId(videoId);
     }
@@ -587,7 +591,8 @@ service cloud.firestore {
           'templeName', 'hindiName', 'tagline', 'location', 'welcomeTitle',
           'welcomeMessage', 'aboutHistory', 'darshanHours', 'contactPerson',
           'mobile', 'whatsapp', 'liveDarshanYoutubeUrl', 'liveDarshanActive',
-          'heroImageUrl', 'aartiBannerUrl', 'gallerySlideDuration', 'updatedAt'
+          'heroImageUrl', 'aartiBannerUrl', 'gallerySlideDuration',
+          'cloudinaryCloudName', 'cloudinaryUploadPreset', 'mediaServerUrl', 'updatedAt'
         ]);
       allow delete: if false;
     }

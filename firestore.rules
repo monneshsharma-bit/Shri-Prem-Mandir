@@ -378,14 +378,42 @@ service cloud.firestore {
       return data.keys().hasAll([
         'id', 'dataUrl', 'mimeType', 'size', 'uploadedBy', 'createdAt'
       ]) && data.keys().hasOnly([
-        'id', 'dataUrl', 'mimeType', 'size', 'fileHash', 'uploadedBy', 'createdAt'
+        'id', 'kind', 'chunkCount', 'dataUrl', 'mimeType', 'size', 'fileHash', 'uploadedBy', 'createdAt'
       ]) &&
       isValidId(data.id) && data.id.size() <= 64 &&
-      data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 850000 &&
-      (data.dataUrl[0:11] == 'data:image/' || data.dataUrl[0:11] == 'data:video/') &&
       data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 80 &&
-      data.size is number && data.size >= 1 && data.size <= 1000000 &&
       (!('fileHash' in data) || (data.fileHash is string && data.fileHash.size() <= 80)) &&
+      data.uploadedBy is string && data.uploadedBy.size() >= 2 && data.uploadedBy.size() <= 128 &&
+      data.createdAt is timestamp &&
+      (
+        (
+          (!('kind' in data) || data.kind == 'single') &&
+          !('chunkCount' in data) &&
+          data.dataUrl is string && data.dataUrl.size() >= 20 && data.dataUrl.size() <= 850000 &&
+          (data.dataUrl[0:11] == 'data:image/' || data.dataUrl[0:11] == 'data:video/') &&
+          data.size is number && data.size >= 1 && data.size <= 1000000
+        ) || (
+          ('kind' in data) && data.kind == 'chunked' &&
+          ('chunkCount' in data) && data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 60 &&
+          data.dataUrl is string && data.dataUrl.size() == 0 &&
+          data.mimeType.size() >= 6 && data.mimeType[0:6] == 'video/' &&
+          data.size is number && data.size >= 1 && data.size <= 30000000
+        )
+      );
+    }
+
+    function isValidMediaChunk(data) {
+      return data.keys().hasAll([
+        'id', 'assetId', 'index', 'dataBase64', 'size', 'uploadedBy', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'assetId', 'index', 'dataBase64', 'size', 'uploadedBy', 'createdAt'
+      ]) &&
+      isValidId(data.id) && data.id.size() <= 32 && data.id.matches('^c[0-9]+$') &&
+      isValidId(data.assetId) && data.assetId.size() <= 64 &&
+      data.index is int && data.index >= 0 && data.index < 60 &&
+      data.id == ('c' + string(data.index)) &&
+      data.dataBase64 is string && data.dataBase64.size() >= 4 && data.dataBase64.size() <= 850000 &&
+      data.size is number && data.size >= 1 && data.size <= 600000 &&
       data.uploadedBy is string && data.uploadedBy.size() >= 2 && data.uploadedBy.size() <= 128 &&
       data.createdAt is timestamp;
     }
@@ -672,6 +700,26 @@ service cloud.firestore {
         incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(assetId);
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(assetId) && isValidId(chunkId);
+        allow list: if false;
+        allow create: if isAdmin() &&
+          isValidId(assetId) &&
+          isValidId(chunkId) &&
+          isValidMediaChunk(incoming()) &&
+          incoming().id == chunkId &&
+          incoming().assetId == assetId &&
+          incoming().uploadedBy == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/media_assets/$(assetId)) &&
+          get(/databases/$(database)/documents/media_assets/$(assetId)).data.uploadedBy == request.auth.uid;
+        allow update: if false;
+        allow delete: if isAdmin() &&
+          isValidId(assetId) &&
+          isValidId(chunkId) &&
+          exists(/databases/$(database)/documents/media_assets/$(assetId));
+      }
     }
   }
 }

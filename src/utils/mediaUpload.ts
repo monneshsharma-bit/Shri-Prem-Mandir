@@ -7,7 +7,9 @@ import {
 import { auth, isAuthorizedAdminEmail, storage } from '../firebase';
 import {
   deleteMediaAssetIfOwned,
+  MAX_CHUNKED_FIRESTORE_VIDEO_BYTES,
   MAX_VIDEO_FIRESTORE_BYTES,
+  saveChunkedVideoAssetToFirestore,
   saveMediaAssetToFirestore,
 } from './mediaAssets';
 import {
@@ -64,6 +66,7 @@ let runtimeCloudConfig: CloudVideoConfig = {
 setRuntimeMediaServerOrigin(envMediaServerUrl);
 
 let cachedExpressHealth: { ok: boolean; checkedAt: number; baseUrl: string } | null = null;
+let firebaseStorageUnavailable = false;
 let memoryOtpTokenGetter: (() => string | null) | null = null;
 
 export function setMediaAuthTokenProvider(getter: () => string | null) {
@@ -922,19 +925,20 @@ async function uploadFileToFirebaseStorage(
       signal.addEventListener('abort', abortHandler, { once: true });
     }
 
-    // Detect uninitialized Firebase Storage bucket or stalled preflight within 12 seconds if 0 bytes move
+    // Detect uninitialized Firebase Storage bucket or stalled preflight within 5 seconds if 0 bytes move
     const stallTimer = window.setInterval(() => {
-      if (!anyBytesTransferred && Date.now() - lastProgressAt > 12000) {
+      if (!anyBytesTransferred && Date.now() - lastProgressAt > 5000) {
         window.clearInterval(stallTimer);
         signal?.removeEventListener('abort', abortHandler);
+        firebaseStorageUnavailable = true;
         task.cancel();
         reject(
           new Error(
-            'Firebase Storage bucket is not responding yet (it may need to be activated in Firebase Console -> Storage -> Get Started).'
+            'Firebase Storage bucket is not responding yet.'
           )
         );
       }
-    }, 2000);
+    }, 1500);
 
     task.on(
       'state_changed',
@@ -1113,25 +1117,53 @@ export async function uploadMediaWithProgress(
     }
 
     if (isFirebaseAdmin) {
-      try {
-        const fbRes = await uploadFileToFirebaseStorage(file, folderPath, onProgress, signal);
+      let storageErrDetail = '';
+
+      if (!firebaseStorageUnavailable) {
+        try {
+          const fbRes = await uploadFileToFirebaseStorage(file, folderPath, onProgress, signal);
+          const thumbUrl = await saveVideoPoster('');
+          return {
+            url: fbRes.url,
+            thumbUrl,
+            kind: 'video',
+            mimeType: fbRes.mimeType,
+            size: fbRes.size,
+            fileHash,
+          };
+        } catch (fbErr) {
+          if (signal?.aborted || (fbErr instanceof Error && fbErr.message === 'Upload cancelled.')) {
+            throw fbErr;
+          }
+          firebaseStorageUnavailable = true;
+          storageErrDetail = fbErr instanceof Error ? fbErr.message : '';
+        }
+      }
+
+      if (file.size <= MAX_CHUNKED_FIRESTORE_VIDEO_BYTES) {
+        const savedChunked = await saveChunkedVideoAssetToFirestore({
+          file,
+          mimeType: normalizeVideoMimeType(file),
+          fileHash,
+          onProgress,
+          signal,
+        });
         const thumbUrl = await saveVideoPoster('');
         return {
-          url: fbRes.url,
+          url: savedChunked.url,
           thumbUrl,
           kind: 'video',
-          mimeType: fbRes.mimeType,
-          size: fbRes.size,
+          mimeType: savedChunked.mimeType,
+          size: savedChunked.size,
           fileHash,
         };
-      } catch (fbErr) {
-        const detail = fbErr instanceof Error ? fbErr.message : '';
-        throw new Error(
-          `Could not upload "${file.name}" (${formatFileSize(file.size)}) on static hosting${
-            detail ? `: ${detail}` : '.'
-          } Options: (1) Enable Firebase Storage in Firebase Console, (2) Add free Cloudinary Cloud Name & Unsigned Preset in Admin -> Settings -> Video Cloud Hosting, or (3) Paste a YouTube video link.`
-        );
       }
+
+      throw new Error(
+        `Video "${file.name}" (${formatFileSize(file.size)}) exceeds the 25 MB free built-in static hosting limit${
+          storageErrDetail ? ` (${storageErrDetail})` : '.'
+        } For videos 25 MB–250 MB on static hosting, paste a YouTube link or configure free Cloudinary in Admin -> Website Content -> Free Cloud Video Hosting.`
+      );
     }
 
     throw new Error(

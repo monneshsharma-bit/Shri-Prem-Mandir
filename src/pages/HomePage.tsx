@@ -77,6 +77,7 @@ import {
   computeFileFingerprint,
   formatFileSize,
   generateImageThumbnail,
+  isExpressUploadAvailable,
   uploadMediaWithProgress,
   validateMediaFile,
 } from '../utils/mediaUpload';
@@ -160,6 +161,11 @@ export function HomePage() {
   const [wallpaperErr, setWallpaperErr] = useState('');
   const [wallpaperSuccess, setWallpaperSuccess] = useState('');
   const [wallpaperDragOver, setWallpaperDragOver] = useState(false);
+  const [expressAvailable, setExpressAvailable] = useState(true);
+
+  useEffect(() => {
+    isExpressUploadAvailable().then(setExpressAvailable);
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -274,10 +280,12 @@ export function HomePage() {
   const existingPhotoHashes = useMemo(() => {
     const set = new Set<string>();
     galleryPhotos.forEach((p) => {
-      if (p.fileHash) set.add(p.fileHash);
+      if (!p.fileHash) return;
+      if (!expressAvailable && p.imageUrl && p.imageUrl.startsWith('/uploads/media/')) return;
+      set.add(p.fileHash);
     });
     return set;
-  }, [galleryPhotos]);
+  }, [expressAvailable, galleryPhotos]);
 
   // Open Multi-Photo Wallpaper & Slideshow Modal
   const openWallpaperSlideshowModal = () => {
@@ -441,10 +449,11 @@ export function HomePage() {
           const baseTitle = item.file.name
             .replace(/\.[^/.]+$/, '')
             .replace(/[_-]+/g, ' ')
+            .trim()
             .slice(0, 80);
           uploadedNewPhotos.push({
             id: newId,
-            title: clampString(baseTitle || 'Temple Wallpaper Slide', 120),
+            title: clampString(baseTitle.length >= 2 ? baseTitle : 'Temple Wallpaper Slide', 120),
             album: 'Temple Chronicles',
             caption: 'Hero Wallpaper Slideshow',
             imageUrl: clampString(uploaded.url, 600),
@@ -521,7 +530,13 @@ export function HomePage() {
       if (settingsSavedExpress) anyExpressSaved = true;
 
       // 3. Also sync Firestore when signed in as verified Firebase Admin
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            auth.currentUser.emailVerified &&
+            isAuthorizedAdminEmail(auth.currentUser.email))
+      );
+      if (canWriteFirestore) {
         try {
           const existingSnap = await getDocs(collection(db, 'gallery'));
           const existingIds = new Set(existingSnap.docs.map((d) => d.id));
@@ -757,10 +772,11 @@ export function HomePage() {
           const baseTitle = item.file.name
             .replace(/\.[^/.]+$/, '')
             .replace(/[_-]+/g, ' ')
+            .trim()
             .slice(0, 80);
           const newPhoto: GalleryPhoto = {
             id: photoId,
-            title: clampString(baseTitle || 'Temple Photograph', 120),
+            title: clampString(baseTitle.length >= 2 ? baseTitle : 'Temple Photograph', 120),
             album: 'Temple Chronicles',
             caption: 'Published to Latest Photos & Temple Gallery',
             imageUrl: clampString(uploaded.url, 600),
@@ -780,7 +796,13 @@ export function HomePage() {
             newPhoto as unknown as Record<string, unknown>,
             true
           );
-          if (isFirebaseAdmin) {
+          const canWriteFirestore = Boolean(
+            isFirebaseAdmin ||
+              (auth.currentUser &&
+                auth.currentUser.emailVerified &&
+                isAuthorizedAdminEmail(auth.currentUser.email))
+          );
+          if (canWriteFirestore) {
             await setDoc(doc(db, 'gallery', photoId), {
               ...newPhoto,
               createdAt: serverTimestamp(),

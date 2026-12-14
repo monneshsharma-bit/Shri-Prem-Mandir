@@ -16,6 +16,8 @@ import {
 export const FIRESTORE_MEDIA_PREFIX = '/spm-media/';
 const MAX_IMAGE_DATA_URL_LENGTH = 580_000;
 export const MAX_VIDEO_FIRESTORE_BYTES = 520 * 1024; // ~520 KB fits safely inside a 1 MiB Firestore document
+export const MAX_CHUNKED_FIRESTORE_VIDEO_BYTES = 25 * 1024 * 1024; // 25 MB across up to 50 Firestore chunk docs
+const FIRESTORE_CHUNK_BYTES = 520 * 1024; // ~710k base64 chars per chunk (< 850k rule & 1 MiB doc limit)
 
 const IDB_NAME = 'spm_media_cache_v1';
 const IDB_STORE = 'assets';
@@ -60,7 +62,7 @@ function openMediaIdb(): Promise<IDBDatabase | null> {
   });
 }
 
-async function readIdbAsset(assetId: string): Promise<string | null> {
+async function readIdbAsset(assetId: string): Promise<string | Blob | null> {
   const database = await openMediaIdb();
   if (!database) return null;
   return new Promise((resolve) => {
@@ -69,8 +71,11 @@ async function readIdbAsset(assetId: string): Promise<string | null> {
       const store = tx.objectStore(IDB_STORE);
       const req = store.get(assetId);
       req.onsuccess = () => {
-        const val = typeof req.result === 'string' ? req.result : null;
-        resolve(val);
+        if (typeof req.result === 'string' || req.result instanceof Blob) {
+          resolve(req.result);
+        } else {
+          resolve(null);
+        }
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -79,14 +84,14 @@ async function readIdbAsset(assetId: string): Promise<string | null> {
   });
 }
 
-async function writeIdbAsset(assetId: string, dataUrl: string): Promise<void> {
+async function writeIdbAsset(assetId: string, value: string | Blob): Promise<void> {
   const database = await openMediaIdb();
   if (!database) return;
   await new Promise<void>((resolve) => {
     try {
       const tx = database.transaction(IDB_STORE, 'readwrite');
       const store = tx.objectStore(IDB_STORE);
-      store.put(dataUrl, assetId);
+      store.put(value, assetId);
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     } catch {
@@ -111,10 +116,41 @@ async function removeIdbAsset(assetId: string): Promise<void> {
   });
 }
 
-export function cacheResolvedMediaAsset(assetId: string, dataUrl: string): void {
-  if (!assetId || !dataUrl) return;
-  memoryAssetCache.set(assetId, dataUrl);
-  void writeIdbAsset(assetId, dataUrl);
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    parts.push(String.fromCharCode(...slice));
+  }
+  return btoa(parts.join(''));
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const bin = atob(base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export function cacheResolvedMediaAsset(assetId: string, value: string | Blob): string {
+  if (!assetId || !value) return '';
+  if (typeof value === 'string') {
+    memoryAssetCache.set(assetId, value);
+    void writeIdbAsset(assetId, value);
+    return value;
+  }
+  const existing = memoryAssetCache.get(assetId);
+  if (existing && existing.startsWith('blob:')) {
+    return existing;
+  }
+  const objectUrl = URL.createObjectURL(value);
+  memoryAssetCache.set(assetId, objectUrl);
+  void writeIdbAsset(assetId, value);
+  return objectUrl;
 }
 
 export async function resolveMediaAssetUrl(url?: string | null): Promise<string> {
@@ -133,7 +169,12 @@ export async function resolveMediaAssetUrl(url?: string | null): Promise<string>
   const task = (async () => {
     try {
       const idbHit = await readIdbAsset(assetId);
-      if (idbHit && idbHit.startsWith('data:')) {
+      if (idbHit instanceof Blob) {
+        const objectUrl = URL.createObjectURL(idbHit);
+        memoryAssetCache.set(assetId, objectUrl);
+        return objectUrl;
+      }
+      if (typeof idbHit === 'string' && idbHit.startsWith('data:')) {
         memoryAssetCache.set(assetId, idbHit);
         return idbHit;
       }
@@ -141,12 +182,44 @@ export async function resolveMediaAssetUrl(url?: string | null): Promise<string>
       const snap = await getDoc(doc(db, 'media_assets', assetId));
       if (!snap.exists()) return '';
 
-      const data = snap.data() as { dataUrl?: string };
+      const data = snap.data() as {
+        kind?: string;
+        chunkCount?: number;
+        mimeType?: string;
+        dataUrl?: string;
+      };
+
+      if (data?.kind === 'chunked' && typeof data.chunkCount === 'number' && data.chunkCount > 0) {
+        const total = data.chunkCount;
+        const buffers: BlobPart[] = new Array<BlobPart>(total);
+        const batchSize = 4;
+
+        for (let start = 0; start < total; start += batchSize) {
+          const end = Math.min(total, start + batchSize);
+          const indices: number[] = [];
+          for (let idx = start; idx < end; idx++) indices.push(idx);
+
+          const chunkSnaps = await Promise.all(
+            indices.map((idx) => getDoc(doc(db, 'media_assets', assetId, 'chunks', `c${idx}`)))
+          );
+
+          for (let k = 0; k < indices.length; k++) {
+            const cSnap = chunkSnaps[k];
+            if (!cSnap.exists()) return '';
+            const cData = cSnap.data() as { dataBase64?: string };
+            if (typeof cData?.dataBase64 !== 'string' || !cData.dataBase64) return '';
+            buffers[indices[k]] = base64ToUint8Array(cData.dataBase64) as unknown as BlobPart;
+          }
+        }
+
+        const blob = new Blob(buffers, { type: data.mimeType || 'video/mp4' });
+        return cacheResolvedMediaAsset(assetId, blob);
+      }
+
       const dataUrl = typeof data?.dataUrl === 'string' ? data.dataUrl : '';
       if (!dataUrl.startsWith('data:')) return '';
 
-      cacheResolvedMediaAsset(assetId, dataUrl);
-      return dataUrl;
+      return cacheResolvedMediaAsset(assetId, dataUrl);
     } catch {
       return '';
     } finally {
@@ -231,7 +304,7 @@ async function compressImageToFirestoreDataUrl(file: File): Promise<{
   const isGif = file.type === 'image/gif' || /\.gif$/i.test(file.name);
   if (isGif && file.size <= 380 * 1024) {
     const rawDataUrl = await readBlobAsDataUrl(file);
-    if (rawDataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH) {
+    if (rawDataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH && rawDataUrl.startsWith('data:image/')) {
       return {
         dataUrl: rawDataUrl,
         mimeType: 'image/gif',
@@ -253,19 +326,21 @@ async function compressImageToFirestoreDataUrl(file: File): Promise<{
     const natH = img.naturalHeight || 900;
     const maxNat = Math.max(natW, natH);
 
-    // If original JPG/PNG/WEBP is already small enough and reasonably sized, keep original directly
+    // If original JPG/PNG/WEBP is already small enough and has valid image data URI prefix, keep original directly
     if (!isGif && maxNat <= 1920 && file.size <= 360 * 1024) {
       const rawDataUrl = await readBlobAsDataUrl(file);
-      if (rawDataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH) {
+      if (rawDataUrl.length <= MAX_IMAGE_DATA_URL_LENGTH && rawDataUrl.startsWith('data:image/')) {
+        const safeMime =
+          file.type && file.type.startsWith('image/') ? file.type : 'image/jpeg';
         return {
           dataUrl: rawDataUrl,
-          mimeType: file.type || 'image/jpeg',
+          mimeType: safeMime,
           byteSize: file.size,
         };
       }
     }
 
-    const dimensionSteps = [1600, 1280, 1024, 800, 640];
+    const dimensionSteps = [1600, 1280, 1024, 800, 640, 480];
     const qualitySteps = [0.86, 0.76, 0.66, 0.56, 0.46];
 
     for (const maxDim of dimensionSteps) {
@@ -375,7 +450,13 @@ export async function saveMediaAssetToFirestore(params: {
   onProgress?.(65);
 
   const assetId = generateRecordId(kind === 'video' ? 'MV' : 'MA');
-  const cleanMime = clampString(mimeType, 80) || 'image/webp';
+  const rawMime = clampString(mimeType, 80);
+  const cleanMime =
+    rawMime.startsWith('image/') || rawMime.startsWith('video/')
+      ? rawMime
+      : kind === 'video'
+      ? 'video/mp4'
+      : 'image/webp';
   const cleanHash = clampString(fileHash || '', 80);
 
   await setDoc(doc(db, 'media_assets', assetId), {
@@ -400,9 +481,133 @@ export async function saveMediaAssetToFirestore(params: {
   };
 }
 
+export async function saveChunkedVideoAssetToFirestore(params: {
+  file: File;
+  mimeType: string;
+  fileHash: string;
+  onProgress?: (pct: number) => void;
+  signal?: AbortSignal;
+}): Promise<{
+  assetId: string;
+  url: string;
+  mimeType: string;
+  size: number;
+}> {
+  const { file, mimeType, fileHash, onProgress, signal } = params;
+  const currentUser = auth.currentUser;
+  if (!currentUser || !isAuthorizedAdminEmail(currentUser.email)) {
+    throw new Error(
+      'Please sign in with an authorized Mandir Admin Gmail account to upload videos.'
+    );
+  }
+  if (!currentUser.emailVerified) {
+    throw new Error(
+      'Please verify your Mandir Admin email address before uploading videos.'
+    );
+  }
+  if (file.size <= 0 || file.size > MAX_CHUNKED_FIRESTORE_VIDEO_BYTES) {
+    throw new Error(
+      `Video exceeds the 25 MB free built-in static hosting limit.`
+    );
+  }
+  if (signal?.aborted) {
+    throw new Error('Upload cancelled.');
+  }
+
+  const rawMime = clampString(mimeType || 'video/mp4', 80);
+  const cleanMime = rawMime.startsWith('video/') ? rawMime : 'video/mp4';
+  const cleanHash = clampString(fileHash || '', 80);
+  const assetId = generateRecordId('MV');
+  const chunkCount = Math.max(1, Math.ceil(file.size / FIRESTORE_CHUNK_BYTES));
+
+  onProgress?.(2);
+
+  await setDoc(doc(db, 'media_assets', assetId), {
+    id: assetId,
+    kind: 'chunked',
+    chunkCount,
+    dataUrl: '',
+    mimeType: cleanMime,
+    size: file.size,
+    ...(cleanHash ? { fileHash: cleanHash } : {}),
+    uploadedBy: currentUser.uid,
+    createdAt: serverTimestamp(),
+  });
+
+  try {
+    for (let index = 0; index < chunkCount; index++) {
+      if (signal?.aborted) {
+        throw new Error('Upload cancelled.');
+      }
+
+      const start = index * FIRESTORE_CHUNK_BYTES;
+      const end = Math.min(file.size, start + FIRESTORE_CHUNK_BYTES);
+      const slice = file.slice(start, end);
+      const buffer = await slice.arrayBuffer();
+      const dataBase64 = arrayBufferToBase64(buffer);
+
+      let uploadedChunk = false;
+      let lastChunkErr: unknown = null;
+
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        if (signal?.aborted) {
+          throw new Error('Upload cancelled.');
+        }
+        try {
+          await setDoc(doc(db, 'media_assets', assetId, 'chunks', `c${index}`), {
+            id: `c${index}`,
+            assetId,
+            index,
+            dataBase64,
+            size: end - start,
+            uploadedBy: currentUser.uid,
+            createdAt: serverTimestamp(),
+          });
+          uploadedChunk = true;
+          break;
+        } catch (err) {
+          lastChunkErr = err;
+          const code = (err as { code?: string })?.code || '';
+          if (code === 'permission-denied' || code === 'invalid-argument') {
+            throw err;
+          }
+          if (attempt < 3) {
+            await new Promise((r) => window.setTimeout(r, 600 * attempt));
+          }
+        }
+      }
+
+      if (!uploadedChunk) {
+        throw lastChunkErr instanceof Error
+          ? lastChunkErr
+          : new Error('Network interrupted while saving video chunks.');
+      }
+
+      onProgress?.(Math.min(98, Math.round(((index + 1) / chunkCount) * 95) + 3));
+    }
+
+    cacheResolvedMediaAsset(assetId, file);
+    onProgress?.(100);
+
+    return {
+      assetId,
+      url: `${FIRESTORE_MEDIA_PREFIX}${assetId}`,
+      mimeType: cleanMime,
+      size: file.size,
+    };
+  } catch (err) {
+    await deleteMediaAssetIfOwned(`${FIRESTORE_MEDIA_PREFIX}${assetId}`).catch(() => {});
+    throw err;
+  }
+}
+
 export async function deleteMediaAssetIfOwned(url?: string | null): Promise<void> {
   const assetId = extractMediaAssetId(url);
   if (!assetId) return;
+  const cached = memoryAssetCache.get(assetId);
+  if (cached && cached.startsWith('blob:')) {
+    URL.revokeObjectURL(cached);
+  }
   memoryAssetCache.delete(assetId);
   await removeIdbAsset(assetId);
 
@@ -412,7 +617,25 @@ export async function deleteMediaAssetIfOwned(url?: string | null): Promise<void
   }
 
   try {
-    await deleteDoc(doc(db, 'media_assets', assetId));
+    const assetRef = doc(db, 'media_assets', assetId);
+    const snap = await getDoc(assetRef).catch(() => null);
+    if (snap && snap.exists()) {
+      const data = snap.data() as { kind?: string; chunkCount?: number };
+      if (data?.kind === 'chunked' && typeof data.chunkCount === 'number' && data.chunkCount > 0) {
+        const batchSize = 8;
+        for (let start = 0; start < data.chunkCount; start += batchSize) {
+          const end = Math.min(data.chunkCount, start + batchSize);
+          const dels: Promise<void>[] = [];
+          for (let idx = start; idx < end; idx++) {
+            dels.push(
+              deleteDoc(doc(db, 'media_assets', assetId, 'chunks', `c${idx}`)).catch(() => {})
+            );
+          }
+          await Promise.all(dels);
+        }
+      }
+      await deleteDoc(assetRef);
+    }
   } catch {
     // Ignore cleanup permission/missing errors
   }

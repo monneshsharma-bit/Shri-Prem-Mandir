@@ -154,7 +154,7 @@ export function VideoGalleryPage() {
       } else if (isCloudinaryConfigured()) {
         setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
       } else {
-        setHostingLabel('Firebase Storage (up to 250 MB) / YouTube Link');
+        setHostingLabel('Free Built-in Video Hosting (up to 25 MB) / YouTube Link');
       }
     });
   }, [uploadPanelOpen, editingVideo]);
@@ -262,7 +262,14 @@ export function VideoGalleryPage() {
       true
     );
 
-    if (isFirebaseAdmin) {
+    const canWriteFirestore = Boolean(
+      isFirebaseAdmin ||
+        (auth.currentUser &&
+          auth.currentUser.emailVerified &&
+          isAuthorizedAdminEmail(auth.currentUser.email))
+    );
+
+    if (canWriteFirestore) {
       try {
         const ref = doc(db, 'videos', videoDoc.id);
         if (isUpdate) {
@@ -355,9 +362,10 @@ export function VideoGalleryPage() {
           const recordId = generateRecordId('VID');
           const safeAlbum =
             item.album.trim().length >= 2 ? clampString(item.album.trim(), 80) : resolvedUploadAlbum;
+          const cleanItemTitle = item.title.trim();
           const videoDoc: GalleryVideo = {
             id: recordId,
-            title: clampString(item.title.trim() || 'Temple Video', 120),
+            title: clampString(cleanItemTitle.length >= 2 ? cleanItemTitle : 'Temple Video', 120),
             album: safeAlbum,
             description: clampString(item.description.trim(), 500),
             videoUrl: clampString(uploaded.url, 600),
@@ -443,9 +451,10 @@ export function VideoGalleryPage() {
         (max, v) => Math.max(max, typeof v.sortOrder === 'number' ? v.sortOrder : 100),
         100
       );
+      const cleanYtTitle = ytFormTitle.trim();
       const videoDoc: GalleryVideo = {
         id: recordId,
-        title: clampString(ytFormTitle.trim() || 'Temple YouTube Video', 120),
+        title: clampString(cleanYtTitle.length >= 2 ? cleanYtTitle : 'Temple YouTube Video', 120),
         album: resolvedUploadAlbum,
         description: clampString(ytFormDescription.trim(), 500),
         videoUrl: '',
@@ -581,7 +590,14 @@ export function VideoGalleryPage() {
         true
       );
 
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            auth.currentUser.emailVerified &&
+            isAuthorizedAdminEmail(auth.currentUser.email))
+      );
+
+      if (canWriteFirestore) {
         const ref = doc(db, 'videos', editingVideo.id);
         await updateDoc(ref, {
           title: cleanTitle,
@@ -647,7 +663,13 @@ export function VideoGalleryPage() {
     setUploadStatus('');
     try {
       const savedViaExpress = await saveTempleMutation('deleteGalleryVideo', vid.id, {}, true);
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            auth.currentUser.emailVerified &&
+            isAuthorizedAdminEmail(auth.currentUser.email))
+      );
+      if (canWriteFirestore) {
         await deleteDoc(doc(db, 'videos', vid.id)).catch((fsErr) => {
           if (!savedViaExpress) throw fsErr;
         });

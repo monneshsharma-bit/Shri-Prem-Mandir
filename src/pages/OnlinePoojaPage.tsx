@@ -26,9 +26,9 @@ export function OnlinePoojaPage() {
 
   const initialDeityId = searchParams.get('deity') || deities[0]?.id || 'hanuman-ji';
 
-  const [devoteeName, setDevoteeName] = useState(user?.displayName || '');
+  const [devoteeName, setDevoteeName] = useState('');
   const [mobile, setMobile] = useState('');
-  const [email, setEmail] = useState(user?.email || '');
+  const [email, setEmail] = useState('');
   const [deityId, setDeityId] = useState(initialDeityId);
   const [poojaType, setPoojaType] = useState(POOJA_CATALOG[0].name);
   const [poojaDate, setPoojaDate] = useState(() => {
@@ -54,12 +54,6 @@ export function OnlinePoojaPage() {
     }
   }, [searchParams, deities]);
 
-  useEffect(() => {
-    if (user) {
-      if (!devoteeName && user.displayName) setDevoteeName(user.displayName);
-      if (!email && user.email) setEmail(user.email);
-    }
-  }, [user, devoteeName, email]);
 
   useEffect(() => {
     if (!authReady || !user || !user.emailVerified) {
@@ -262,7 +256,7 @@ export function OnlinePoojaPage() {
               </div>
             </div>
           ) : (
-            <form onSubmit={handleSubmit} className="space-y-6">
+            <form onSubmit={handleSubmit} autoComplete="off" className="space-y-6">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
                 <div>
                   <label className="block text-xs uppercase tracking-wider font-semibold text-[#4A0E17] mb-1.5">
@@ -270,6 +264,8 @@ export function OnlinePoojaPage() {
                   </label>
                   <input
                     type="text"
+                    name="pooja_devotee_fullname"
+                    autoComplete="new-password"
                     required
                     maxLength={100}
                     value={devoteeName}
@@ -284,6 +280,8 @@ export function OnlinePoojaPage() {
                   </label>
                   <input
                     type="tel"
+                    name="pooja_devotee_phone"
+                    autoComplete="off"
                     required
                     maxLength={20}
                     value={mobile}
@@ -301,6 +299,8 @@ export function OnlinePoojaPage() {
                   </label>
                   <input
                     type="email"
+                    name="pooja_devotee_contact_email"
+                    autoComplete="new-password"
                     maxLength={120}
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -532,8 +532,8 @@ export function OnlinePoojaPage() {
               <p className="text-xs text-[#5C3A31]">
                 {t(
                   language,
-                  `No bookings linked to ${user.email} yet.`,
-                  `${user.email} से अभी तक कोई बुकिंग जुड़ी नहीं है।`
+                  'No Pooja bookings linked to your signed-in account yet.',
+                  'आपकी साइन-इन आईडी से अभी तक कोई पूजा बुकिंग जुड़ी नहीं है।'
                 )}
               </p>
             ) : (

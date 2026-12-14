@@ -167,6 +167,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   const [replaceTargetVideo, setReplaceTargetVideo] = useState<GalleryVideo | null>(null);
   const [replaceVideoPct, setReplaceVideoPct] = useState(0);
   const [hostingLabel, setHostingLabel] = useState('Resumable Video Upload (up to 250 MB)');
+  const [expressAvailable, setExpressAvailable] = useState(true);
 
   // Sync unified sorted library list whenever Firestore data refreshes
   const baseUnifiedList = useMemo<UnifiedMediaEntry[]>(() => {
@@ -227,12 +228,13 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
 
   useEffect(() => {
     isExpressUploadAvailable().then((expressOk) => {
+      setExpressAvailable(expressOk);
       if (expressOk) {
         setHostingLabel('Resumable Media Server (up to 250 MB)');
       } else if (isCloudinaryConfigured()) {
         setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
       } else {
-        setHostingLabel('Firebase Storage (up to 250 MB) / YouTube Link');
+        setHostingLabel('Free Built-in Video Hosting (up to 25 MB) / YouTube Link');
       }
     });
   }, []);
@@ -240,10 +242,12 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
   const existingPhotoHashes = useMemo(() => {
     const set = new Set<string>();
     galleryPhotos.forEach((p) => {
-      if (p.fileHash) set.add(p.fileHash);
+      if (!p.fileHash) return;
+      if (!expressAvailable && p.imageUrl && p.imageUrl.startsWith('/uploads/media/')) return;
+      set.add(p.fileHash);
     });
     return set;
-  }, [galleryPhotos]);
+  }, [expressAvailable, galleryPhotos]);
 
   const handleFilesSelected = async (
     filesList: FileList | null,
@@ -306,7 +310,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
       currentNames.add(nameKey);
 
       const ext = file.name.split('.').pop()?.toUpperCase() || check.kind.toUpperCase();
-      const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').slice(0, 80);
+      const baseTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 80);
 
       newItems.push({
         localId: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -317,7 +321,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
         fileName: file.name,
         fileSize: file.size,
         fileTypeLabel: ext,
-        title: baseTitle || (check.kind === 'video' ? 'Temple Video' : 'Temple Photo'),
+        title: baseTitle.length >= 2 ? baseTitle : check.kind === 'video' ? 'Temple Video' : 'Temple Photo',
         album: defaultAlbum || (check.kind === 'video' ? 'Daily Aarti' : 'Deities Darshan'),
         caption: '',
         status: defaultStatus,
@@ -411,10 +415,18 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
           80
         );
 
+        const canWriteFirestore = Boolean(
+          isFirebaseAdmin ||
+            (auth.currentUser &&
+              auth.currentUser.emailVerified &&
+              isAuthorizedAdminEmail(auth.currentUser.email))
+        );
+        const trimmedTitle = item.title.trim();
+
         if (uploaded.kind === 'image') {
           const photoDoc: GalleryPhoto = {
             id: recordId,
-            title: clampString(item.title || 'Temple Photograph', 120),
+            title: clampString(trimmedTitle.length >= 2 ? trimmedTitle : 'Temple Photograph', 120),
             album: safeAlbum,
             caption: clampString(item.caption, 400),
             imageUrl: clampString(uploaded.url, 600),
@@ -434,7 +446,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             photoDoc as unknown as Record<string, unknown>,
             true
           );
-          if (isFirebaseAdmin) {
+          if (canWriteFirestore) {
             await setDoc(doc(db, 'gallery', recordId), {
               ...photoDoc,
               createdAt: serverTimestamp(),
@@ -450,7 +462,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
         } else {
           const videoDoc: GalleryVideo = {
             id: recordId,
-            title: clampString(item.title || 'Temple Video', 120),
+            title: clampString(trimmedTitle.length >= 2 ? trimmedTitle : 'Temple Video', 120),
             album: safeAlbum,
             description: clampString(item.caption, 500),
             videoUrl: clampString(uploaded.url, 600),
@@ -472,7 +484,7 @@ export function AdminBatchMediaManager({ onNotify, onError }: AdminBatchMediaMan
             videoDoc as unknown as Record<string, unknown>,
             true
           );
-          if (isFirebaseAdmin) {
+          if (canWriteFirestore) {
             await setDoc(doc(db, 'videos', recordId), {
               ...videoDoc,
               createdAt: serverTimestamp(),

@@ -87,7 +87,7 @@ export function OnlineAartiPage() {
       } else if (isCloudinaryConfigured()) {
         setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
       } else {
-        setHostingLabel('Firebase Storage / Free YouTube Link');
+        setHostingLabel('Free Built-in Video Hosting (up to 25 MB) / YouTube Link');
       }
     });
   }, [uploadTargetAarti]);
@@ -161,8 +161,8 @@ export function OnlineAartiPage() {
       setUploadErr(
         t(
           language,
-          'Please sign in with the authorized Admin account (mail2monesh@gmail.com) first.',
-          'आरती वीडियो सहेजने के लिए पहले अधिकृत एडमिन खाते (mail2monesh@gmail.com) से साइन इन करें।'
+          'Please sign in with an authorized Mandir Admin account first.',
+          'आरती वीडियो सहेजने के लिए पहले अधिकृत मंदिर एडमिन खाते से साइन इन करें।'
         )
       );
       return;
@@ -211,12 +211,21 @@ export function OnlineAartiPage() {
         ? 'recorded_video'
         : 'youtube_live';
 
+      const safeName = clampString(uploadTargetAarti.name || 'Temple Aarti', 120);
+      const safeTiming = clampString(uploadTargetAarti.timing || 'Daily Aarti', 80);
+      const safePeriod: AartiPeriod =
+        uploadTargetAarti.period === 'morning' ||
+        uploadTargetAarti.period === 'evening' ||
+        uploadTargetAarti.period === 'special'
+          ? uploadTargetAarti.period
+          : 'special';
+
       const updatedFields = {
         id: uploadTargetAarti.id,
-        name: clampString(uploadTargetAarti.name, 120),
+        name: safeName.length >= 2 ? safeName : 'Temple Aarti',
         hindiName: clampString(uploadTargetAarti.hindiName || '', 120),
-        period: uploadTargetAarti.period,
-        timing: clampString(uploadTargetAarti.timing, 80),
+        period: safePeriod,
+        timing: safeTiming.length >= 2 ? safeTiming : 'Daily Aarti',
         description: clampString(uploadTargetAarti.description || '', 600),
         streamType: nextStreamType,
         youtubeUrl: cleanYt,
@@ -234,7 +243,13 @@ export function OnlineAartiPage() {
         updatedFields,
         true
       );
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            isAuthorizedAdminEmail(auth.currentUser.email) &&
+            auth.currentUser.emailVerified)
+      );
+      if (canWriteFirestore) {
         try {
           await setDoc(doc(db, 'aarti', uploadTargetAarti.id), {
             ...updatedFields,
@@ -293,12 +308,21 @@ export function OnlineAartiPage() {
     setUploadErr('');
     try {
       const oldVideoUrl = targetItem.recordedVideoUrl || '';
+      const safeName = clampString(targetItem.name || 'Temple Aarti', 120);
+      const safeTiming = clampString(targetItem.timing || 'Daily Aarti', 80);
+      const safePeriod: AartiPeriod =
+        targetItem.period === 'morning' ||
+        targetItem.period === 'evening' ||
+        targetItem.period === 'special'
+          ? targetItem.period
+          : 'special';
+
       const clearedFields = {
         id: targetItem.id,
-        name: clampString(targetItem.name, 120),
+        name: safeName.length >= 2 ? safeName : 'Temple Aarti',
         hindiName: clampString(targetItem.hindiName || '', 120),
-        period: targetItem.period,
-        timing: clampString(targetItem.timing, 80),
+        period: safePeriod,
+        timing: safeTiming.length >= 2 ? safeTiming : 'Daily Aarti',
         description: clampString(targetItem.description || '', 600),
         streamType: 'recorded_video' as StreamType,
         youtubeUrl: '',
@@ -315,7 +339,13 @@ export function OnlineAartiPage() {
         clearedFields,
         true
       );
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            isAuthorizedAdminEmail(auth.currentUser.email) &&
+            auth.currentUser.emailVerified)
+      );
+      if (canWriteFirestore) {
         try {
           await setDoc(doc(db, 'aarti', targetItem.id), {
             ...clearedFields,
@@ -335,6 +365,9 @@ export function OnlineAartiPage() {
         await deleteRemoteMediaIfOwned(oldVideoUrl);
       }
       setConfirmClearCardId(null);
+      if (selectedAarti?.id === targetItem.id) {
+        setSelectedAarti({ ...targetItem, ...clearedFields });
+      }
       await refreshPublicData();
       if (uploadTargetAarti?.id === targetItem.id) {
         setYoutubeInput('');
@@ -764,22 +797,36 @@ export function OnlineAartiPage() {
                       src={videoPreviewUrl}
                       controls
                       playsInline
-                      className="w-full max-h-60 bg-black mx-auto"
+                      className="w-full max-h-56 bg-black mx-auto"
                     />
                     {selectedVideoFile && (
                       <p className="text-xs font-mono-nums text-[#4A0E17]">
                         {selectedVideoFile.name} ({formatFileSize(selectedVideoFile.size)})
                       </p>
                     )}
-                    <button
-                      type="button"
-                      disabled={uploadingVideo}
-                      onClick={() => videoInputRef.current?.click()}
-                      className="inline-flex items-center gap-2 px-4 py-2 bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>{t(language, 'Choose Different Video', 'दूसरा वीडियो चुनें')}</span>
-                    </button>
+                    <div className="flex flex-wrap items-center justify-center gap-2.5">
+                      <button
+                        type="submit"
+                        disabled={uploadingVideo || !isAdmin}
+                        className="inline-flex items-center gap-2 px-5 py-2 bg-[#E66C14] hover:bg-[#cf5c0c] text-white text-xs font-semibold disabled:opacity-50"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {uploadingVideo
+                            ? t(language, 'Uploading Video...', 'वीडियो अपलोड हो रहा है...')
+                            : t(language, 'Upload & Save Video Now', 'अभी वीडियो अपलोड व सहेजें')}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={uploadingVideo}
+                        onClick={() => videoInputRef.current?.click()}
+                        className="inline-flex items-center gap-2 px-4 py-2 bg-[#4A0E17] text-[#F6DF9B] text-xs font-semibold"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>{t(language, 'Choose Different Video', 'दूसरा वीडियो चुनें')}</span>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div
@@ -848,7 +895,7 @@ export function OnlineAartiPage() {
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2.5 pt-2 border-t border-[#C59B38]/30">
+              <div className="flex flex-wrap items-center gap-2.5 pt-3 pb-1 border-t border-[#C59B38]/30 sticky bottom-0 bg-[#FBF7EE] z-10">
                 <button
                   type="submit"
                   disabled={uploadingVideo || !isAdmin}

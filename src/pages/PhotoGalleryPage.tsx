@@ -207,6 +207,7 @@ export function PhotoGalleryPage() {
   const [galleryUploadMsg, setGalleryUploadMsg] = useState('');
   const [galleryUploadErr, setGalleryUploadErr] = useState('');
   const [hostingLabel, setHostingLabel] = useState('Resumable Video Upload (up to 250 MB)');
+  const [expressAvailable, setExpressAvailable] = useState(true);
   const [replaceTargetVideo, setReplaceTargetVideo] = useState<GalleryVideo | null>(null);
   const [replacingVideoId, setReplacingVideoId] = useState<string | null>(null);
   const [replaceVideoPct, setReplaceVideoPct] = useState(0);
@@ -220,14 +221,14 @@ export function PhotoGalleryPage() {
   }, []);
 
   useEffect(() => {
-    if (!isAdmin || !uploadPanelOpen) return;
     isExpressUploadAvailable().then((expressOk) => {
+      setExpressAvailable(expressOk);
       if (expressOk) {
         setHostingLabel('Resumable Media Server (up to 250 MB)');
       } else if (isCloudinaryConfigured()) {
         setHostingLabel('Cloudinary Free Video CDN (up to 250 MB)');
       } else {
-        setHostingLabel('Firebase Storage (up to 250 MB) / YouTube Link');
+        setHostingLabel('Free Built-in Video Hosting (up to 25 MB) / YouTube Link');
       }
     });
   }, [isAdmin, uploadPanelOpen]);
@@ -235,10 +236,12 @@ export function PhotoGalleryPage() {
   const existingPhotoHashes = useMemo(() => {
     const set = new Set<string>();
     galleryPhotos.forEach((p) => {
-      if (p.fileHash) set.add(p.fileHash);
+      if (!p.fileHash) return;
+      if (!expressAvailable && p.imageUrl && p.imageUrl.startsWith('/uploads/media/')) return;
+      set.add(p.fileHash);
     });
     return set;
-  }, [galleryPhotos]);
+  }, [expressAvailable, galleryPhotos]);
 
   const stageGalleryFiles = async (
     filesList: FileList | null,
@@ -385,8 +388,15 @@ export function PhotoGalleryPage() {
           const baseTitle = item.file.name
             .replace(/\.[^/.]+$/, '')
             .replace(/[_-]+/g, ' ')
+            .trim()
             .slice(0, 80);
           const id = generateRecordId(uploaded.kind === 'video' ? 'VID' : 'PHO');
+          const canWriteFirestore = Boolean(
+            isFirebaseAdmin ||
+              (auth.currentUser &&
+                auth.currentUser.emailVerified &&
+                isAuthorizedAdminEmail(auth.currentUser.email))
+          );
 
           const safeAlbumRaw = (uploadAlbum || 'Temple Chronicles').trim();
           const safeAlbum = clampString(
@@ -397,7 +407,7 @@ export function PhotoGalleryPage() {
           if (uploaded.kind === 'image') {
             const docData: GalleryPhoto = {
               id,
-              title: clampString(baseTitle || 'Temple Photograph', 120),
+              title: clampString(baseTitle.length >= 2 ? baseTitle : 'Temple Photograph', 120),
               album: safeAlbum,
               caption: '',
               imageUrl: clampString(uploaded.url, 600),
@@ -417,7 +427,7 @@ export function PhotoGalleryPage() {
               docData as unknown as Record<string, unknown>,
               true
             );
-            if (isFirebaseAdmin) {
+            if (canWriteFirestore) {
               await setDoc(doc(db, 'gallery', id), {
                 ...docData,
                 createdAt: serverTimestamp(),
@@ -433,7 +443,7 @@ export function PhotoGalleryPage() {
           } else {
             const docData: GalleryVideo = {
               id,
-              title: clampString(baseTitle || 'Temple Video', 120),
+              title: clampString(baseTitle.length >= 2 ? baseTitle : 'Temple Video', 120),
               album: safeAlbum,
               description: '',
               videoUrl: clampString(uploaded.url, 600),
@@ -452,7 +462,7 @@ export function PhotoGalleryPage() {
               docData as unknown as Record<string, unknown>,
               true
             );
-            if (isFirebaseAdmin) {
+            if (canWriteFirestore) {
               await setDoc(doc(db, 'videos', id), {
                 ...docData,
                 createdAt: serverTimestamp(),
@@ -556,7 +566,14 @@ export function PhotoGalleryPage() {
         true
       );
 
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            auth.currentUser.emailVerified &&
+            isAuthorizedAdminEmail(auth.currentUser.email))
+      );
+
+      if (canWriteFirestore) {
         const ref = doc(db, 'videos', target.id);
         await updateDoc(ref, {
           videoUrl: nextVideoUrl,
@@ -784,7 +801,13 @@ export function PhotoGalleryPage() {
         { gallerySlideDuration: validDuration },
         true
       );
-      if (isFirebaseAdmin) {
+      const canWriteFirestore = Boolean(
+        isFirebaseAdmin ||
+          (auth.currentUser &&
+            auth.currentUser.emailVerified &&
+            isAuthorizedAdminEmail(auth.currentUser.email))
+      );
+      if (canWriteFirestore) {
         await setDoc(doc(db, 'website_settings', 'main'), {
           ...buildWebsiteSettingsFirestorePayload(websiteSettings, {
             gallerySlideDuration: validDuration,
